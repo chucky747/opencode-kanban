@@ -2,6 +2,7 @@
 import { createMemo, createSignal, runWithOwner, untrack, type Accessor, type Owner } from "solid-js"
 import { BoardError, defaultEnv, type Env, type Filters } from "../board"
 import { type Board, emptyBoard, encodeBoard } from "../model"
+import { decodeIndex, indexBoard, summarizeBoard, type BoardSummary } from "../board-index"
 import type { Sync } from "../sync"
 import {
   BOARD_STORE_INITIAL,
@@ -65,17 +66,35 @@ export function openBoard(ctx: any, location: ProjectLocation): BoardHandle {
       ...base,
       write(board) {
         const ok = base.write(board)
-        if (ok) sync?.publish(syncKey, encodeBoard(board))
+        if (ok) {
+          sync?.publish(syncKey, encodeBoard(board))
+          recordSummary(ctx, location, board)
+        }
         return ok
       },
       reset(board) {
         base.reset(board)
         sync?.publish(syncKey, encodeBoard(board))
+        recordSummary(ctx, location, board)
       },
     }
     handles.set(key, handle)
   }
   return handle
+}
+
+export function applySummary(ctx: any, summary: BoardSummary) {
+  const store = ctx.stores.index
+  if (!store?.value) return
+  store.update((draft: { json: string }) => {
+    draft.json = JSON.stringify(indexBoard(decodeIndex(draft.json), summary))
+  })
+}
+
+function recordSummary(ctx: any, location: ProjectLocation, board: Board) {
+  const summary = summarizeBoard(location, board, new Date().toISOString())
+  applySummary(ctx, summary)
+  sync?.publish("board-index", JSON.stringify(summary))
 }
 
 export type Screen =

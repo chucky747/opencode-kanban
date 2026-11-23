@@ -103,3 +103,11 @@ npx --yes bun run build      # writes dist/gui-experimental.cjs (committed)
 ## License
 
 MIT
+## Swarm integration (optional)
+
+With Swarm active, **Project** switches between boards grouped by server, and
+**All boards** shows the projects and the latest counts saved by this manager.
+**Start session** can target a project on another connected node. The card
+links to that chat and shows its live status. Boards still live on the
+manager, not on the remote server. Without Swarm, the normal per-project
+board works without these controls.

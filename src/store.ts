@@ -40,7 +40,8 @@ export function normalizeDirectory(value: string) {
 }
 
 export function locationKey(location: ProjectLocation) {
-  return `${location.server}\n${normalizeDirectory(location.directory).toLowerCase()}`
+  const path = normalizeDirectory(location.directory)
+  return `${location.server}\n${/^(?:[a-z]:|\/\/)/i.test(path) ? path.toLowerCase() : path || "/"}`
 }
 
 /** The last path segment, for display. */

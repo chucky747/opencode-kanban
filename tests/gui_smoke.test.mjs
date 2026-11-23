@@ -2,7 +2,7 @@
 // It proves the bundle's setup registers its entry points and that the panel renders and
 // round-trips cards through storage. It does not replace the live Desktop checks.
 // Run: node --test tests/gui_smoke.test.mjs   (after `npx --yes bun run build`)
-import { test } from "node:test"
+import { afterEach, test } from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
@@ -90,7 +90,12 @@ const ui = {
   Code: (p) => el("pre", {}, p.content),
 }
 
-function harness() {
+const disposers = []
+afterEach(() => {
+  for (const dispose of disposers.splice(0).reverse()) dispose()
+})
+
+function harness(swarm) {
   document.body.innerHTML = ""
   const toasts = []
   const tabsOpened = []
@@ -116,7 +121,11 @@ function harness() {
   const ctx = {
     id: "opencode-kanban",
     options: { user: "me" },
-    stores: { prefs: mkStore({ json: "{}" }) },
+    stores: { prefs: mkStore({ json: "{}" }), index: mkStore({ json: "{}" }) },
+    use: (token) => {
+      assert.equal(token.id, "opencode-swarm.nodes")
+      return () => swarm ? { status: "active", value: swarm } : { status: "inactive" }
+    },
     storage: {
       store(key, opts) {
         const k = `${key}|${opts.scope.server}|${opts.scope.directory}`
@@ -161,6 +170,7 @@ function harness() {
     Panel: { kind: "panel" },
     Command: { kind: "command" },
     Slot: { kind: "slot" },
+    Contract: { define: (id) => ({ id }) },
     MenuItem: { kind: "menu-item" },
   }
   const source = readFileSync(resolve(here, "../dist/gui-experimental.cjs"), "utf8")
@@ -171,11 +181,12 @@ function harness() {
   let root
   solid.createRoot((dispose) => {
     root = dispose
+    disposers.push(dispose)
     mod.exports.default.setup(ctx)
   })
   const mount = el("div")
   document.body.append(mount)
-  web.render(() => reg.panels[0].render({ session, tab: { id: "main" }, screen: {} }), mount)
+  disposers.push(web.render(() => reg.panels[0].render({ session, tab: { id: "main" }, screen: {} }), mount))
   const boardDoc = () => JSON.parse([...stores.values()][0]?.value.doc || "{}")
   return { ctx, reg, mount, toasts, tabsOpened, prompts, boardDoc, dialogs, root }
 }
@@ -201,6 +212,8 @@ test("the panel renders the four default columns and adds a card inline", async 
   await flush()
   const region = h.mount.querySelector('[aria-label="Kanban board"]')
   assert.ok(region, "board region")
+  assert.equal(h.mount.querySelector('[data-menu="Project"]'), null)
+  assert.equal(byText(h.mount, "[role=tab]", "All boards"), undefined)
   const columns = [...h.mount.querySelectorAll("[data-kb-column]")].map((n) => n.dataset.kbColumn)
   assert.deepEqual(columns, ["todo", "in_progress", "review", "done"])
   h.mount.querySelector('[aria-label="Add card to Todo"]').click()
@@ -213,6 +226,32 @@ test("the panel renders the four default columns and adds a card inline", async 
   assert.equal(h.boardDoc().cards.length, 1)
   assert.equal(h.boardDoc().cards[0].title, "Smoke card")
   assert.ok(h.mount.querySelector('[data-kb-card]'), "card rendered")
+})
+
+test("Swarm project switching uses a separate board and indexes changes in All boards", async () => {
+  const projects = [
+    { node: "sidecar", nodeName: "This machine", id: "a", name: "proj-a", worktree: "C:/work/proj-a" },
+    { node: "pi", nodeName: "Pi", id: "b", name: "remote-project", worktree: "/work/remote-project" },
+  ]
+  const h = harness({ version: 1, projects: () => projects, refreshProjects: async () => {}, node: (id) => ({ name: id === "pi" ? "Pi" : "This machine" }) })
+  await flush()
+  h.mount.querySelector('[data-menu-item="remote-project — /work/remote-project"]').click()
+  await flush()
+  h.mount.querySelector('[aria-label="Add card to Todo"]').click()
+  await flush()
+  const input = h.mount.querySelector('[aria-label="New card in Todo"]')
+  input.value = "Remote fixture card"
+  input.dispatchEvent(new window.Event("input"))
+  input.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter" }))
+  await flush()
+  assert.match(h.mount.textContent, /Remote fixture card/)
+  byText(h.mount, '[role=tab]', "All boards").click()
+  await flush()
+  const overview = h.mount.querySelector('[data-kb-all-boards]')
+  assert.match(overview.textContent, /This machine.*No board yet.*Pi.*1 open · 0 in progress · 0 done/)
+  h.mount.querySelector(`[data-menu-item="Back to this chat's project"]`).click()
+  await flush()
+  assert.doesNotMatch(h.mount.textContent, /Remote fixture card/)
 })
 
 test("Alt+ArrowRight moves the focused card and offers Undo", async () => {

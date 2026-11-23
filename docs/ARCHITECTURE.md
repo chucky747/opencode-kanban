@@ -79,3 +79,18 @@ Escape cancels a drag. The keyboard alternatives are the card menu and Alt+Arrow
 5. `ctx.tabs.open({ server, id }, { focus: true })`.
 
 The fallback is `ctx.layout.draft(...)`, which cannot be linked to the card.
+
+## Optional Swarm integration
+
+Kanban defines a local token for `opencode-swarm.nodes` and exposes extra
+controls only while protocol version 1 is active. Boards are still stored on
+the manager and isolated by `{ server, directory }`. The store wrapper
+updates Kanban’s own global overview index on write, reset and undo. Open
+counts include all non-done cards; in-progress counts exclude the first
+non-done column. The overview lists projects from Swarm and summaries from
+this manager, not from other managers’ storage.
+
+The card’s board and the new chat’s destination are independent. Use the
+chosen server client to start the chat, then update the original board
+handle and persist the destination server with the session ID. The optional
+status view reads the linked session through Swarm without moving the card.

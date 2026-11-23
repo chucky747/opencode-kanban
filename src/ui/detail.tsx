@@ -42,6 +42,7 @@ import type { Controller } from "./controller"
 import { MentionTextarea } from "./mention-input"
 import { announce } from "./notify"
 import { loadAgents, openLinkedChat, openStartSessionDialog } from "./session-link"
+import { LinkedStatuses } from "./swarm"
 import {
   border,
   danger,
@@ -715,6 +716,7 @@ function Sessions(props: { c: Controller; card: Card }) {
               <c.ctx.ui.Icon name="bubble-5" size="small" />
               <span style={{ flex: 1, "min-width": 0, overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>{title()}</span>
               <span style={{ color: faint, ...font.meta }}>{relativeTime(link.createdAt)}</span>
+              <LinkedStatuses ctx={c.ctx} links={[link]} />
               <c.ctx.ui.Button size="small" variant="ghost" onClick={() => openLinkedChat(c, link.server, link.sessionID)}>
                 Open chat
               </c.ctx.ui.Button>

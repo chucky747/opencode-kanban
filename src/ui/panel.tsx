@@ -3,7 +3,8 @@ import { Match, Show, Switch, createEffect, createMemo, createSignal, on, type A
 import { assignees, findCard, SWIMLANE_LABEL, type Swimlane } from "../board"
 import { emptyBoard, ISSUE_TYPES, ISSUE_TYPE_LABEL, PRIORITIES, PRIORITY_LABEL } from "../model"
 import { unread } from "../notifications"
-import { projectLocation, projectName, type Prefs, type View } from "../store"
+import { locationKey, projectLocation, projectName, type Prefs, type ProjectLocation, type View } from "../store"
+import { useSwarm } from "../swarm-contract"
 import { BoardView } from "./board"
 import { createController, type Controller } from "./controller"
 import { openCreateDialog } from "./create"
@@ -14,6 +15,7 @@ import { openQuickFind } from "./quickfind"
 import { SettingsView } from "./settings"
 import { EmptyState, ErrorNotice, HeaderBar, Styles, TabStrip, font, muted } from "./theme"
 import { TimelineView } from "./timeline"
+import { AllBoards } from "./swarm"
 
 export type Request = { nonce: number; kind: "create" | "open" | "find"; value?: string; consumed?: boolean }
 
@@ -35,7 +37,7 @@ export function BoardPanel(props: {
   consume: () => void
 }) {
   const ctx = props.ctx
-  const location = createMemo(
+  const source = createMemo(
     () => {
       const session = props.session()
       return session ? projectLocation(session) : undefined
@@ -43,6 +45,26 @@ export function BoardPanel(props: {
     undefined,
     { equals: (a, b) => a?.server === b?.server && a?.directory === b?.directory },
   )
+  const swarm = useSwarm(ctx)
+  const [override, setOverride] = createSignal<ProjectLocation>()
+  const [allBoards, setAllBoards] = createSignal(false)
+  const [refreshing, setRefreshing] = createSignal(false)
+  const location = () => (swarm() ? override() : undefined) ?? source()
+  const refresh = async () => {
+    const active = swarm()
+    if (!active || refreshing()) return
+    setRefreshing(true)
+    try { await active.refreshProjects() }
+    catch { ctx.toast.show({ variant: "error", title: "Could not refresh projects" }) }
+    finally { setRefreshing(false) }
+  }
+  createEffect(on(swarm, (value) => {
+    if (value) void refresh()
+    else {
+      setOverride(undefined)
+      setAllBoards(false)
+    }
+  }))
   const c = createController(ctx, location, props.user)
   createEffect(() => {
     const s = props.session()
@@ -52,11 +74,35 @@ export function BoardPanel(props: {
   const [selected, setSelected] = createSignal<ReadonlySet<string>>(new Set())
   const open = (id: string) => c.setScreen({ kind: "detail", cardId: id })
   const back = () => c.setScreen({ kind: "main" })
+  const selectBoard = (next?: ProjectLocation) => {
+    setOverride(next)
+    setAllBoards(false)
+    setBulk(false)
+    setSelected(new Set<string>())
+    c.setFilters(() => ({}))
+    back()
+  }
+  createEffect(on(() => props.session()?.key, () => selectBoard(), { defer: true }))
+  const projectMenu = () => {
+    const projects = swarm()?.projects() ?? []
+    return [
+      { label: "Back to this chat's project", disabled: !override(), onSelect: () => selectBoard() },
+      { label: refreshing() ? "Refreshing projects…" : "Refresh projects", disabled: refreshing(), onSelect: () => void refresh() },
+      ...[...new Set(projects.map((project) => project.node))].map((node) => {
+        const group = projects.filter((project) => project.node === node)
+        return { type: "group" as const, label: group[0]!.nodeName, items: group.map((project) => ({
+          label: `${project.name} — ${project.worktree}`,
+          onSelect: () => selectBoard({ server: node, directory: project.worktree }),
+        })) }
+      }),
+    ]
+  }
 
   // Commands and slash commands hand requests to the panel of the current session.
   createEffect(
     on([props.request, c.ready], ([request, ready]) => {
       if (request.consumed || !ready) return
+      setAllBoards(false)
       props.consume()
       // Run outside this effect: a dialog belongs to the scope that opened it, and consuming the request
       // re-runs the effect, which would close a dialog opened here at once.
@@ -144,9 +190,12 @@ export function BoardPanel(props: {
       <HeaderBar
         ctx={ctx}
         title="Board"
-        meta={location() ? projectName(location()!.directory) : undefined}
+        meta={location() ? [override() && swarm()?.node(override()!.server)?.name, projectName(location()!.directory)].filter(Boolean).join(" · ") : undefined}
         actions={
           <>
+            <Show when={swarm()}>
+              <ctx.ui.Menu label="Project" trigger="button" icon="folder" items={projectMenu()} />
+            </Show>
             <ctx.ui.Button size="small" variant="ghost-muted" icon="speech-bubble" onClick={() => c.setScreen({ kind: "inbox" })}>
               {unreadCount() ? `Inbox (${unreadCount()})` : "Inbox"}
             </ctx.ui.Button>
@@ -162,11 +211,11 @@ export function BoardPanel(props: {
       />
       <TabStrip
         label="Board views"
-        tabs={VIEWS}
-        active={c.view()}
-        onSelect={(view) => c.setView(view)}
+        tabs={swarm() ? [...VIEWS, { id: "all" as const, label: "All boards" }] : VIEWS}
+        active={allBoards() && swarm() ? "all" : c.view()}
+        onSelect={(view) => { setAllBoards(view === "all"); if (view !== "all") c.setView(view) }}
         end={
-          <>
+          <Show when={!allBoards()}>
             <div style={{ width: "150px" }}>
               <ctx.ui.TextInput
                 class="kb-field"
@@ -205,10 +254,15 @@ export function BoardPanel(props: {
                 }}
               />
             </Show>
-          </>
+          </Show>
         }
       />
       <Switch>
+        <Match when={allBoards() && swarm()}>
+          <Show when={!refreshing()} fallback={<div role="status" style={{ padding: "12px" }}><ctx.ui.Loader /> Loading projects</div>}>
+            <AllBoards ctx={ctx} projects={swarm()!.projects()} open={selectBoard} />
+          </Show>
+        </Match>
         <Match when={c.view() === "board"}>
           <BoardView c={c} compact={compact} swimlane={swimlane} bulk={bulk} selected={selected} setSelected={setSelected} onOpen={open} />
         </Match>

@@ -411,6 +411,7 @@ export function BoardView(props: BoardViewProps) {
             </Show>
           </div>
         </Show>
+        <LinkedStatuses ctx={c.ctx} links={card().sessions} />
       </div>
     )
   }
@@ -648,3 +649,4 @@ export function BoardView(props: BoardViewProps) {
     </div>
   )
 }
+import { LinkedStatuses } from "./swarm"

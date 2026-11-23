@@ -4,7 +4,7 @@ import { createSync, windowChannel } from "./sync"
 import { Command, MenuItem, Panel, Plugin, Slot, Store } from "@opencode/plugin/gui"
 import { decodeBoard } from "./model"
 import { decodePrefs, PrefsSchema, projectLocation, type Prefs } from "./store"
-import { openBoard, setRootOwner, setSync } from "./ui/controller"
+import { applySummary, openBoard, setRootOwner, setSync } from "./ui/controller"
 import { BoardPanel, controllers, type Request } from "./ui/panel"
 
 export const OPEN_KEYBIND = "mod+shift+k"
@@ -13,6 +13,7 @@ export const FIND_KEYBIND = "mod+shift+j"
 const definition = Plugin.define({
   stores: {
     prefs: Store.global(PrefsSchema, { json: "{}" }),
+    index: Store.global(PrefsSchema, { json: "{}" }),
   },
 })
 
@@ -20,6 +21,9 @@ const setup: Plugin.Setup<typeof definition> = (ctx) => {
   setRootOwner(getOwner())
   const sync = createSync(windowChannel())
   setSync(sync)
+  sync.subscribe("board-index", (json) => {
+    try { applySummary(ctx, JSON.parse(json)) } catch { /* ignore malformed messages */ }
+  })
   onCleanup(() => {
     sync.close()
     setSync(undefined)
