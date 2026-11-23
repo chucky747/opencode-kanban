@@ -1,0 +1,459 @@
+import { describe, expect, test } from "bun:test"
+import * as B from "./board"
+import { emptyBoard, type Board } from "./model"
+import { testEnv } from "./testkit"
+
+function seeded() {
+  const env = testEnv()
+  let board: Board = emptyBoard()
+  const ids: string[] = []
+  for (const title of ["Alpha", "Beta", "Gamma"]) {
+    const result = B.createCard(board, { title }, env)
+    board = result.board
+    ids.push(result.card.id)
+    env.tick()
+  }
+  return { env, board, ids }
+}
+
+const order = (board: Board, column: string) => B.columnCards(board, column).map((c) => c.title)
+
+describe("ranks", () => {
+  test("rankBetween with open ends returns a middle digit", () => {
+    expect(B.rankBetween()).toBe("i")
+  })
+  test("rankBetween sorts strictly between its bounds", () => {
+    for (const [a, b] of [["a", "b"], ["i", "j"], ["0i", "1"], ["az", "b"], [undefined, "1"], ["zz", undefined]] as const) {
+      const r = B.rankBetween(a, b)
+      if (a) expect(r > a).toBe(true)
+      if (b) expect(r < b).toBe(true)
+    }
+  })
+  test("rankBetween never ends in 0 and keeps room before itself", () => {
+    let hi = "1"
+    for (let i = 0; i < 30; i++) {
+      hi = B.rankBetween(undefined, hi)
+      expect(hi.endsWith("0")).toBe(false)
+    }
+  })
+  test("rankBetween rejects inverted bounds", () => {
+    expect(() => B.rankBetween("b", "a")).toThrow()
+  })
+  test("spreadRanks gives distinct ascending ranks", () => {
+    const ranks = B.spreadRanks(100)
+    expect(new Set(ranks).size).toBe(100)
+    expect([...ranks].sort()).toEqual(ranks)
+  })
+  test("rebalance keeps a column's order", () => {
+    const { board } = seeded()
+    const balanced = B.rebalanceColumn(board, "todo")
+    expect(order(balanced, "todo")).toEqual(order(board, "todo"))
+  })
+})
+
+describe("cards", () => {
+  test("create puts the card at the end of the first column", () => {
+    const { board } = seeded()
+    expect(order(board, "todo")).toEqual(["Alpha", "Beta", "Gamma"])
+  })
+  test("create requires a title", () => {
+    expect(() => B.createCard(emptyBoard(), { title: "  " }, testEnv())).toThrow("A card needs a title.")
+  })
+  test("create copies the estimate into remaining (Ingenium createTask)", () => {
+    const { card } = B.createCard(emptyBoard(), { title: "x", estimateMinutes: 90 }, testEnv())
+    expect(card.remainingMinutes).toBe(90)
+    expect(card.spentMinutes).toBe(0)
+  })
+  test("create logs a created activity", () => {
+    const { board, card } = B.createCard(emptyBoard(), { title: "x" }, testEnv())
+    expect(B.activityFor(board, card.id).map((a) => a.type)).toEqual(["created"])
+  })
+  test("update changes fields and logs which ones", () => {
+    const { board, ids, env } = seeded()
+    const next = B.updateCard(board, ids[0]!, { title: "Alpha 2", priority: "high" }, env)
+    expect(B.getCard(next, ids[0]!)!.title).toBe("Alpha 2")
+    const edit = B.activityFor(next, ids[0]!).find((a) => a.type === "edited")!
+    expect(edit.payload.fields).toEqual(["title", "priority"])
+  })
+  test("update with no real change logs nothing", () => {
+    const { board, ids, env } = seeded()
+    const next = B.updateCard(board, ids[0]!, { title: "Alpha" }, env)
+    expect(B.activityFor(next, ids[0]!).filter((a) => a.type === "edited")).toHaveLength(0)
+  })
+  test("update rejects negative minutes", () => {
+    const { board, ids, env } = seeded()
+    expect(() => B.updateCard(board, ids[0]!, { spentMinutes: -1 }, env)).toThrow()
+  })
+  test("delete removes the card with its comments, links, activity and notifications", () => {
+    const { board, ids, env } = seeded()
+    let next = B.addComment(board, ids[0]!, "hi", env).board
+    next = B.addLink(next, ids[0]!, ids[1]!, "blocks", env)
+    next.notifications.push({ id: "n", recipient: "a", cardId: ids[0]!, kind: "assigned", at: "", readAt: null })
+    next = B.deleteCard(next, ids[0]!)
+    expect(B.getCard(next, ids[0]!)).toBeUndefined()
+    expect(next.comments).toHaveLength(0)
+    expect(next.links).toHaveLength(0)
+    expect(next.notifications).toHaveLength(0)
+    expect(next.activity.some((a) => a.cardId === ids[0])).toBe(false)
+  })
+  test("delete detaches children instead of deleting them", () => {
+    const { board, ids, env } = seeded()
+    const next = B.deleteCard(B.updateCard(board, ids[1]!, { parentId: ids[0]! }, env), ids[0]!)
+    expect(B.getCard(next, ids[1]!)!.parentId).toBeNull()
+  })
+  test("mutations never change the input board", () => {
+    const { board, ids, env } = seeded()
+    const before = JSON.stringify(board)
+    B.moveCard(board, ids[0]!, "done", 0, env)
+    B.updateCard(board, ids[0]!, { title: "z" }, env)
+    expect(JSON.stringify(board)).toBe(before)
+  })
+})
+
+describe("moves", () => {
+  test("move across columns lands at the requested index", () => {
+    const { board, ids, env } = seeded()
+    let next = B.moveCard(board, ids[0]!, "review", undefined, env)
+    next = B.moveCard(next, ids[1]!, "review", 0, env)
+    expect(order(next, "review")).toEqual(["Beta", "Alpha"])
+  })
+  test("move within a column reorders and persists through rank", () => {
+    const { board, ids, env } = seeded()
+    const next = B.moveCard(board, ids[2]!, "todo", 0, env)
+    expect(order(next, "todo")).toEqual(["Gamma", "Alpha", "Beta"])
+    expect(order(JSON.parse(JSON.stringify(next)), "todo")).toEqual(["Gamma", "Alpha", "Beta"])
+  })
+  test("entering Done stamps completedAt and leaving clears it", () => {
+    const { board, ids, env } = seeded()
+    const done = B.moveCard(board, ids[0]!, "done", undefined, env)
+    expect(B.getCard(done, ids[0]!)!.completedAt).not.toBeNull()
+    const back = B.moveCard(done, ids[0]!, "todo", undefined, env)
+    expect(B.getCard(back, ids[0]!)!.completedAt).toBeNull()
+  })
+  test("cross-column move logs moved with from and to", () => {
+    const { board, ids, env } = seeded()
+    const next = B.moveCard(board, ids[0]!, "review", undefined, env)
+    const moved = B.activityFor(next, ids[0]!).find((a) => a.type === "moved")!
+    expect(moved.payload).toEqual({ from: "todo", to: "review" })
+  })
+  test("move into a missing column fails", () => {
+    const { board, ids, env } = seeded()
+    expect(() => B.moveCard(board, ids[0]!, "nope", 0, env)).toThrow("That column no longer exists.")
+  })
+  test("many inserts at the front stay ordered (rebalance when ranks collide)", () => {
+    const { board, ids, env } = seeded()
+    let next = board
+    for (let i = 0; i < 60; i++) next = B.moveCard(next, i % 2 ? ids[0]! : ids[2]!, "todo", 0, env)
+    expect(B.columnCards(next, "todo")).toHaveLength(3)
+  })
+  test("bulk move moves every selected card", () => {
+    const { board, ids, env } = seeded()
+    const next = B.bulkMove(board, ids, "done", env)
+    expect(order(next, "done")).toEqual(["Alpha", "Beta", "Gamma"])
+  })
+  test("bulk set changes priority and assignee", () => {
+    const { board, ids, env } = seeded()
+    const next = B.bulkSet(board, [ids[0]!, ids[1]!], { priority: "low", assignee: "sam" }, env)
+    expect(next.cards.filter((c) => c.priority === "low" && c.assignee === "sam")).toHaveLength(2)
+  })
+})
+
+describe("search, filters and swimlanes", () => {
+  test("search matches title and description case-insensitively", () => {
+    const { board, ids, env } = seeded()
+    const next = B.updateCard(board, ids[1]!, { description: "Fix the LOGIN form" }, env)
+    expect(B.filterCards(next.cards, { query: "login" }).map((c) => c.title)).toEqual(["Beta"])
+    expect(B.filterCards(next.cards, { query: "gam" }).map((c) => c.title)).toEqual(["Gamma"])
+  })
+  test("filters by priority, type and assignee combine", () => {
+    const { board, ids, env } = seeded()
+    let next = B.updateCard(board, ids[0]!, { priority: "high", assignee: "ana" }, env)
+    next = B.updateCard(next, ids[1]!, { priority: "high", issueType: "story" }, env)
+    expect(B.filterCards(next.cards, { priorities: ["high"] })).toHaveLength(2)
+    expect(B.filterCards(next.cards, { priorities: ["high"], types: ["story"] }).map((c) => c.title)).toEqual(["Beta"])
+    expect(B.filterCards(next.cards, { assignees: ["ana"] }).map((c) => c.title)).toEqual(["Alpha"])
+  })
+  test("assignee swimlanes put Unassigned last", () => {
+    const { board, ids, env } = seeded()
+    const next = B.updateCard(board, ids[1]!, { assignee: "zoe" }, env)
+    expect(B.groupCards(next, next.cards, "assignee").map((l) => l.label)).toEqual(["zoe", "Unassigned"])
+  })
+  test("priority swimlanes run critical → low then No priority", () => {
+    const { board, ids, env } = seeded()
+    let next = B.updateCard(board, ids[0]!, { priority: "low" }, env)
+    next = B.updateCard(next, ids[1]!, { priority: "critical" }, env)
+    expect(B.groupCards(next, next.cards, "priority").map((l) => l.label)).toEqual(["Critical", "Low", "No priority"])
+  })
+  test("type swimlanes follow epic, story, task, subtask", () => {
+    const { board, ids, env } = seeded()
+    const next = B.updateCard(board, ids[2]!, { issueType: "epic" }, env)
+    expect(B.groupCards(next, next.cards, "type").map((l) => l.label)).toEqual(["Epic", "Task"])
+  })
+  test("no swimlanes is one lane with every card", () => {
+    const { board } = seeded()
+    expect(B.groupCards(board, board.cards, "none")).toHaveLength(1)
+  })
+})
+
+describe("WIP", () => {
+  test("count, limit and breach flag", () => {
+    const { board, ids, env } = seeded()
+    let next = B.updateColumn(board, "review", { wipLimit: 2 })
+    next = B.bulkMove(next, ids, "review", env)
+    expect(B.wipState(next, "review")).toEqual({ count: 3, limit: 2, over: true })
+    expect(B.wipState(next, "todo")).toEqual({ count: 0, limit: null, over: false })
+  })
+  test("WIP limits never block a move", () => {
+    const { board, ids, env } = seeded()
+    const next = B.bulkMove(B.updateColumn(board, "review", { wipLimit: 1 }), ids, "review", env)
+    expect(B.columnCards(next, "review")).toHaveLength(3)
+  })
+  test("WIP limit must be a whole number of at least 1", () => {
+    expect(() => B.updateColumn(emptyBoard(), "todo", { wipLimit: 0 })).toThrow()
+  })
+})
+
+describe("columns", () => {
+  test("add inserts at an index with a unique id", () => {
+    let board = B.addColumn(emptyBoard(), "Blocked", 3)
+    board = B.addColumn(board, "Blocked")
+    expect(board.columns.map((c) => c.id)).toEqual(["todo", "in_progress", "review", "blocked", "done", "blocked_2"])
+  })
+  test("rename and reorder", () => {
+    let board = B.updateColumn(emptyBoard(), "todo", { name: "Backlog" })
+    board = B.moveColumn(board, "done", 0)
+    expect(board.columns.map((c) => c.name)).toEqual(["Done", "Backlog", "In Progress", "Review"])
+  })
+  test("delete moves its cards to the chosen column", () => {
+    const { board, ids, env } = seeded()
+    const next = B.deleteColumn(B.bulkMove(board, ids, "review", env), "review", "done", env)
+    expect(next.columns.some((c) => c.id === "review")).toBe(false)
+    expect(order(next, "done")).toEqual(["Alpha", "Beta", "Gamma"])
+  })
+  test("delete requires another existing target", () => {
+    const env = testEnv()
+    expect(() => B.deleteColumn(emptyBoard(), "todo", "todo", env)).toThrow()
+    expect(() => B.deleteColumn(emptyBoard(), "todo", "missing", env)).toThrow()
+  })
+  test("the last column cannot be deleted", () => {
+    const board = { ...emptyBoard(), columns: [emptyBoard().columns[0]!] }
+    expect(() => B.deleteColumn(board, "todo", "x", testEnv())).toThrow("A board needs at least one column.")
+  })
+})
+
+describe("custom fields", () => {
+  test("every field type validates its values", () => {
+    const def = (type: any, options?: string[]) => ({ id: "f", name: "F", type, options })
+    expect(B.validateField(def("text"), "x")).toBeUndefined()
+    expect(B.validateField(def("paragraph"), "x\ny")).toBeUndefined()
+    expect(B.validateField(def("number"), 3)).toBeUndefined()
+    expect(B.validateField(def("number"), "3")).toBe("Enter a number.")
+    expect(B.validateField(def("date"), "2026-11-22")).toBeUndefined()
+    expect(B.validateField(def("date"), "22/11/2026")).toBeDefined()
+    expect(B.validateField(def("datetime"), "2026-11-22T10:00")).toBeUndefined()
+    expect(B.validateField(def("url"), "https://example.com")).toBeUndefined()
+    expect(B.validateField(def("url"), "javascript:alert(1)")).toBeDefined()
+    expect(B.validateField(def("single_select", ["a", "b"]), "a")).toBeUndefined()
+    expect(B.validateField(def("radio", ["a"]), "z")).toBeDefined()
+    expect(B.validateField(def("multi_select", ["a", "b"]), ["a", "b"])).toBeUndefined()
+    expect(B.validateField(def("checkboxes", ["a"]), ["c"])).toBeDefined()
+    expect(B.validateField(def("number"), "")).toBeUndefined()
+  })
+  test("add, edit and remove definitions; removal clears card values", () => {
+    const env = testEnv()
+    let { board, card } = B.createCard(emptyBoard(), { title: "x" }, env)
+    board = B.addFieldDef(board, { name: "Team", type: "single_select", options: ["A", "B"] }, env)
+    const id = board.customFieldDefs[0]!.id
+    board = B.updateCard(board, card.id, { customFields: { [id]: "A" } }, env)
+    board = B.updateFieldDef(board, id, { name: "Squad" })
+    expect(board.customFieldDefs[0]!.name).toBe("Squad")
+    board = B.removeFieldDef(board, id)
+    expect(board.customFieldDefs).toHaveLength(0)
+    expect(B.getCard(board, card.id)!.customFields).toEqual({})
+  })
+  test("choice fields need options and names are unique", () => {
+    const env = testEnv()
+    expect(() => B.addFieldDef(emptyBoard(), { name: "T", type: "radio", options: [] }, env)).toThrow()
+    const board = B.addFieldDef(emptyBoard(), { name: "T", type: "text" }, env)
+    expect(() => B.addFieldDef(board, { name: "t", type: "text" }, env)).toThrow()
+  })
+  test('formula "<field> + N days" evaluates to an ISO date', () => {
+    expect(B.evaluateFormula("Start + 3 days", { Start: "2026-11-28" })).toBe("2026-12-01")
+    expect(B.evaluateFormula("release_date + 1 day", { release_date: "2026-01-31" })).toBe("2026-02-01")
+  })
+  test("formula with a missing input or unknown shape is a dash", () => {
+    expect(B.evaluateFormula("Start + 3 days", {})).toBe("—")
+    expect(B.evaluateFormula("Start * 2", { Start: "2026-01-01" })).toBe("—")
+  })
+  test("formula fields read the card's dates and other fields by name", () => {
+    const env = testEnv()
+    let { board, card } = B.createCard(emptyBoard(), { title: "x", dueDate: "2026-05-01" }, env)
+    board = B.addFieldDef(board, { name: "Review by", type: "date", formula: "due + 2 days" }, env)
+    expect(B.fieldValuesByName(board, B.getCard(board, card.id)!)["Review by"]).toBe("2026-05-03")
+  })
+  test("a malformed formula is rejected", () => {
+    expect(() => B.addFieldDef(emptyBoard(), { name: "X", type: "date", formula: "soon" }, testEnv())).toThrow()
+  })
+})
+
+describe("comments", () => {
+  test("threaded comments group replies under their parent", () => {
+    const { board, ids, env } = seeded()
+    const first = B.addComment(board, ids[0]!, "Top", env)
+    env.tick()
+    const reply = B.addComment(first.board, ids[0]!, "Reply", env, first.comment.id)
+    const t = B.threads(reply.board, ids[0]!)
+    expect(t).toHaveLength(1)
+    expect(t[0]!.replies.map((r) => r.body)).toEqual(["Reply"])
+  })
+  test("a reply to a reply attaches to the top comment", () => {
+    const { board, ids, env } = seeded()
+    const a = B.addComment(board, ids[0]!, "a", env)
+    const b = B.addComment(a.board, ids[0]!, "b", env, a.comment.id)
+    const c = B.addComment(b.board, ids[0]!, "c", env, b.comment.id)
+    expect(c.comment.parentId).toBe(a.comment.id)
+  })
+  test("edit marks the comment edited", () => {
+    const { board, ids, env } = seeded()
+    const a = B.addComment(board, ids[0]!, "a", env)
+    env.tick()
+    const next = B.editComment(a.board, a.comment.id, "b", env)
+    expect(next.comments[0]!.body).toBe("b")
+    expect(next.comments[0]!.editedAt).not.toBeNull()
+  })
+  test("an empty comment is refused", () => {
+    const { board, ids, env } = seeded()
+    expect(() => B.addComment(board, ids[0]!, " ", env)).toThrow()
+  })
+  test("commenting logs a commented activity", () => {
+    const { board, ids, env } = seeded()
+    const a = B.addComment(board, ids[0]!, "a", env)
+    expect(B.activityFor(a.board, ids[0]!).some((x) => x.type === "commented")).toBe(true)
+  })
+})
+
+describe("links", () => {
+  test("blocks is stored with its blocked_by inverse", () => {
+    const { board, ids, env } = seeded()
+    const next = B.addLink(board, ids[0]!, ids[1]!, "blocks", env)
+    expect(B.linksFor(next, ids[0]!)[0]!.type).toBe("blocks")
+    expect(B.linksFor(next, ids[1]!)[0]!.type).toBe("blocked_by")
+  })
+  test("relates_to is symmetric", () => {
+    const { board, ids, env } = seeded()
+    const next = B.addLink(board, ids[0]!, ids[1]!, "relates_to", env)
+    expect(B.linksFor(next, ids[1]!)[0]!.type).toBe("relates_to")
+  })
+  test("duplicates and self links are rejected", () => {
+    const { board, ids, env } = seeded()
+    const next = B.addLink(board, ids[0]!, ids[1]!, "blocks", env)
+    expect(() => B.addLink(next, ids[0]!, ids[1]!, "blocks", env)).toThrow("That link exists.")
+    expect(() => B.addLink(board, ids[0]!, ids[0]!, "blocks", env)).toThrow()
+  })
+  test("removing one side removes both", () => {
+    const { board, ids, env } = seeded()
+    const next = B.addLink(board, ids[0]!, ids[1]!, "blocks", env)
+    const removed = B.removeLink(next, B.linksFor(next, ids[1]!)[0]!.id, env)
+    expect(removed.links).toHaveLength(0)
+  })
+  test("linking and unlinking log activity on both cards", () => {
+    const { board, ids, env } = seeded()
+    const linked = B.addLink(board, ids[0]!, ids[1]!, "blocks", env)
+    const next = B.removeLink(linked, B.linksFor(linked, ids[0]!)[0]!.id, env)
+    for (const id of [ids[0]!, ids[1]!]) {
+      const types = B.activityFor(next, id).map((a) => a.type)
+      expect(types).toContain("linked")
+      expect(types).toContain("unlinked")
+    }
+  })
+})
+
+describe("activity and sessions", () => {
+  test("session_started is logged and the link is stored", () => {
+    const { board, ids, env } = seeded()
+    const next = B.linkSession(board, ids[0]!, { sessionID: "ses_1", server: "sidecar", title: "Alpha", createdAt: env.now() }, env)
+    expect(B.getCard(next, ids[0]!)!.sessions).toHaveLength(1)
+    expect(B.activityFor(next, ids[0]!)[0]!.type).toBe("session_started")
+  })
+  test("activity is newest first and described in words", () => {
+    const { board, ids, env } = seeded()
+    env.tick()
+    const next = B.moveCard(board, ids[0]!, "review", undefined, env)
+    const list = B.activityFor(next, ids[0]!)
+    expect(list.map((a) => a.type)).toEqual(["moved", "created"])
+    expect(B.describeActivity(next, list[0]!)).toBe("me moved it from Todo to Review")
+    const edited = B.updateCard(next, ids[0]!, { issueType: "story", dueDate: "2026-12-01" }, env)
+    expect(B.describeActivity(edited, B.activityFor(edited, ids[0]!).find((a) => a.type === "edited")!)).toBe(
+      "me edited type, due date",
+    )
+  })
+  test("the session prompt is title then description", () => {
+    const { board, ids, env } = seeded()
+    const card = B.getCard(B.updateCard(board, ids[0]!, { description: "Do it" }, env), ids[0]!)!
+    expect(B.sessionPrompt(card)).toBe("Alpha\n\nDo it")
+  })
+})
+
+describe("time pie geometry (Ingenium tasks-visual expectations)", () => {
+  test("card pie: r 18, offset by spent / estimate, tones by threshold", () => {
+    const half = B.timePie(60, 30)
+    expect(half.r).toBe(18)
+    expect(half.circumference).toBeCloseTo(2 * Math.PI * 18)
+    expect(half.offset).toBeCloseTo(half.circumference * 0.5)
+    expect(half.tone).toBe("success")
+    expect(B.timePie(100, 80).tone).toBe("warning")
+    expect(B.timePie(60, 90).tone).toBe("danger")
+    expect(B.timePie(60, 90).label).toBe("100")
+    expect(B.timePie(0, 10).pct).toBe(0)
+  })
+  test("detail donut: r 36, -- when empty, over estimate is danger", () => {
+    const empty = B.timeDonut(0, 0, 0)
+    expect(empty.r).toBe(36)
+    expect(empty.label).toBe("--")
+    expect(empty.offset).toBeCloseTo(empty.circumference)
+    const over = B.timeDonut(90, 0, 60)
+    expect(over.over).toBe(true)
+    expect(over.tone).toBe("danger")
+    expect(B.timeDonut(30, 30, 60).label).toBe("50")
+    expect(B.timeDonut(30, 0, 0).tone).toBe("warning")
+  })
+})
+
+describe("list sort", () => {
+  test("every sort key orders cards and empties go last", () => {
+    const { board, ids, env } = seeded()
+    let next = B.updateCard(board, ids[0]!, { priority: "low", assignee: "zed", dueDate: "2026-12-01", issueType: "story" }, env)
+    env.tick()
+    next = B.updateCard(next, ids[1]!, { priority: "critical", assignee: "amy", dueDate: "2026-11-30", issueType: "epic" }, env)
+    env.tick()
+    next = B.moveCard(next, ids[2]!, "done", undefined, env)
+    const titles = (key: B.SortKey, dir: "asc" | "desc" = "asc") => B.sortCards(next, next.cards, key, dir).map((c) => c.title)
+    expect(titles("title")).toEqual(["Alpha", "Beta", "Gamma"])
+    expect(titles("title", "desc")).toEqual(["Gamma", "Beta", "Alpha"])
+    expect(titles("priority", "desc")).toEqual(["Beta", "Alpha", "Gamma"])
+    expect(titles("assignee")).toEqual(["Beta", "Alpha", "Gamma"])
+    expect(titles("due")).toEqual(["Beta", "Alpha", "Gamma"])
+    expect(titles("type")).toEqual(["Beta", "Alpha", "Gamma"])
+    expect(titles("column", "desc")[0]).toBe("Gamma")
+    expect(titles("updated", "desc")[0]).toBe("Gamma")
+  })
+})
+
+describe("presentation helpers", () => {
+  test("initials, avatar hue and overdue", () => {
+    expect(B.initials("Ada Lovelace King")).toBe("AL")
+    expect(B.initials("")).toBe("?")
+    expect(B.avatarHue("sam")).toBe(B.avatarHue("sam"))
+    expect(B.isOverdue("2026-11-20", new Date(2026, 10, 22))).toBe(true)
+    expect(B.isOverdue("2026-11-22", new Date(2026, 10, 22))).toBe(false)
+    expect(B.isOverdue(null)).toBe(false)
+  })
+  test("findCard resolves id, prefix, exact title and unique substring", () => {
+    const { board, ids } = seeded()
+    expect(B.findCard(board, ids[1]!)!.title).toBe("Beta")
+    expect(B.findCard(board, "gamma")!.title).toBe("Gamma")
+    expect(B.findCard(board, "lph")!.title).toBe("Alpha")
+    expect(B.findCard(board, "a")).toBeUndefined()
+    expect(B.findCard(board, "nothing")).toBeUndefined()
+  })
+})

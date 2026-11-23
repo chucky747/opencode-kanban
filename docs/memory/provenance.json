@@ -1,0 +1,22 @@
+{
+  "notes": {
+    "owner-decisions": {
+      "applied": "2026-11-23T03:22:35+00:00",
+      "note_sha256": "2d6a035154a8822ae5f969dc84a48cc6ea31adefceea236cda74f44c1dff1aa1",
+      "origin": "user-instruction",
+      "review": {
+        "basis": "user-instruction",
+        "recorded": "2026-11-23T03:22:35+00:00",
+        "reference": "planning conversation 2026-11-22"
+      },
+      "sources": {
+        "README.md": "9276e5e50aca9240f11e84114551d2a15e33d0748c7ba3d3266e17a12f798934",
+        "docs/ARCHITECTURE.md": "ddd7939e171eb7376c66e72fb408245d6fbcd6fcfc4ec402401d59ea3bb3e01c",
+        "docs/PARITY.md": "977c17d57946d37b66e4029c217253615819fb21de3c3e56e5bced196c2c4134"
+      },
+      "updated": "2026-11-22",
+      "verified": "2026-11-22"
+    }
+  },
+  "version": 1
+}

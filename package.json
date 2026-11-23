@@ -1,0 +1,43 @@
+{
+  "name": "opencode-kanban",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "A per-project kanban board in the OpenCode Desktop side panel, ported from the Veyra (Ingenium) task board.",
+  "license": "MIT",
+  "author": "jtmb",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jtmb/opencode-kanban.git"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "kanban",
+    "board",
+    "tasks"
+  ],
+  "scripts": {
+    "build": "vite build",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./gui-experimental": "./dist/gui-experimental.cjs",
+    "./rpc": "./src/rpc.ts"
+  },
+  "dependencies": {
+    "@opencode/client": "2.3.2",
+    "@opencode/plugin": "2.3.2",
+    "effect": "4.1.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "@types/node": "^24.0.0",
+    "happy-dom": "^21.0.4",
+    "solid-js": "^1.9.17",
+    "typescript": "^7.0.2",
+    "vite": "^7.3.7",
+    "vite-plugin-solid": "^2.11.10"
+  }
+}
