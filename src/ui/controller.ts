@@ -2,6 +2,7 @@
 import { createMemo, createSignal, runWithOwner, untrack, type Accessor, type Owner } from "solid-js"
 import { BoardError, defaultEnv, type Env, type Filters } from "../board"
 import { type Board, emptyBoard, encodeBoard } from "../model"
+import type { Sync } from "../sync"
 import {
   BOARD_STORE_INITIAL,
   BOARD_STORE_KEY,
@@ -20,6 +21,17 @@ let rootOwner: Owner | null = null
  * Stores opened inside a slot or panel would end with that scope (the host disposes a registration whose scope
  * ended), leaving a cached handle that never loads. Open them under the plugin's setup owner instead.
  */
+let sync: Sync | undefined
+
+/** The window's cross-window sync, set once by setup. */
+export function setSync(value: Sync | undefined) {
+  sync = value
+}
+
+export function getSync() {
+  return sync
+}
+
 export function setRootOwner(owner: Owner | null) {
   rootOwner = owner
   // Read-only diagnostics for live checks: which project stores are open and loaded.
@@ -39,7 +51,28 @@ export function openBoard(ctx: any, location: ProjectLocation): BoardHandle {
         scope: { server: location.server, directory: location.directory },
       })
     const persisted = rootOwner ? runWithOwner(rootOwner, open) : untrack(open)
-    handle = boardHandle(persisted)
+    const base = boardHandle(persisted)
+    const syncKey = `board\n${key}`
+    // Apply other windows' writes; the host persists them but does not refresh a loaded value.
+    sync?.subscribe(syncKey, (doc) => {
+      if (persisted.value !== undefined && persisted.value.doc !== doc) {
+        persisted.update((draft: { doc: string }) => {
+          draft.doc = doc
+        })
+      }
+    })
+    handle = {
+      ...base,
+      write(board) {
+        const ok = base.write(board)
+        if (ok) sync?.publish(syncKey, encodeBoard(board))
+        return ok
+      },
+      reset(board) {
+        base.reset(board)
+        sync?.publish(syncKey, encodeBoard(board))
+      },
+    }
     handles.set(key, handle)
   }
   return handle

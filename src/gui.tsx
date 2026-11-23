@@ -1,9 +1,10 @@
 // Window half: registers the board panel and its entry points, mirroring plugins/scheduled.
-import { Show, createMemo, createSignal, getOwner } from "solid-js"
+import { Show, createMemo, createSignal, getOwner, onCleanup } from "solid-js"
+import { createSync, windowChannel } from "./sync"
 import { Command, MenuItem, Panel, Plugin, Slot, Store } from "@opencode/plugin/gui"
 import { decodeBoard } from "./model"
 import { decodePrefs, PrefsSchema, projectLocation, type Prefs } from "./store"
-import { openBoard, setRootOwner } from "./ui/controller"
+import { openBoard, setRootOwner, setSync } from "./ui/controller"
 import { BoardPanel, controllers, type Request } from "./ui/panel"
 
 export const OPEN_KEYBIND = "mod+shift+k"
@@ -17,6 +18,12 @@ const definition = Plugin.define({
 
 const setup: Plugin.Setup<typeof definition> = (ctx) => {
   setRootOwner(getOwner())
+  const sync = createSync(windowChannel())
+  setSync(sync)
+  onCleanup(() => {
+    sync.close()
+    setSync(undefined)
+  })
   const user = typeof (ctx.options as any)?.user === "string" && (ctx.options as any).user.trim() ? (ctx.options as any).user.trim() : "me"
   const panelKey = `${ctx.id}:main`
   const prefs = createMemo<Prefs>(() => decodePrefs((ctx.stores.prefs.value as { json?: string } | undefined)?.json))
@@ -25,7 +32,14 @@ const setup: Plugin.Setup<typeof definition> = (ctx) => {
     ctx.stores.prefs.update((draft: any) => {
       draft.json = json
     })
+    sync.publish("prefs", json)
   }
+  sync.subscribe("prefs", (json) => {
+    if ((ctx.stores.prefs.value as { json?: string } | undefined)?.json === json) return
+    ctx.stores.prefs.update((draft: any) => {
+      draft.json = json
+    })
+  })
   const [request, setRequest] = createSignal<Request>({ nonce: 0, kind: "create", consumed: true })
   const ask = (kind: Request["kind"], value?: string) => setRequest((r) => ({ nonce: r.nonce + 1, kind, value, consumed: false }))
   const consume = () => setRequest((r) => ({ ...r, consumed: true }))

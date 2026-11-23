@@ -1,5 +1,5 @@
 ---
-{"version":1,"owner":"opencode-memory","scope":"repo","id":"owner-decisions","title":"Owner decisions for the kanban port","tags":["kanban","storage","scope","sessions","parity","repository"],"kind":"decision","updated":"2026-11-22","verified":"2026-11-22","sources":["README.md","docs/ARCHITECTURE.md","docs/PARITY.md"],"origin":"user-instruction","review":{"basis":"user-instruction","reference":"planning conversation 2026-11-22","reviewedAt":"2026-11-22"},"claims":[{"id":"owner-decisions","type":"decision","evidence":["README.md","docs/ARCHITECTURE.md"],"review":{"basis":"user-instruction","reference":"planning conversation 2026-11-22","reviewedAt":"2026-11-22"}}]}
+{"version":1,"owner":"opencode-memory","scope":"repo","id":"owner-decisions","title":"Owner decisions for the kanban port","tags":["kanban","storage","scope","sessions","parity","repository"],"kind":"decision","updated":"2026-11-22","verified":"2026-11-22","sources":["docs/ARCHITECTURE.md","docs/PORTING.md"],"origin":"user-instruction","review":{"basis":"user-instruction","reference":"planning conversation 2026-11-22","reviewedAt":"2026-11-22"},"claims":[{"id":"owner-decisions","type":"decision","evidence":["docs/ARCHITECTURE.md","docs/PORTING.md"],"review":{"basis":"user-instruction","reference":"planning conversation 2026-11-22","reviewedAt":"2026-11-22"}}]}
 ---
 
 # Owner decisions for the kanban port
@@ -25,6 +25,5 @@ The owner made these decisions in the planning conversation of 2026-11-22.
 
 ## Sources
 
-- `README.md`
 - `docs/ARCHITECTURE.md`
-- `docs/PARITY.md`
+- `docs/PORTING.md`

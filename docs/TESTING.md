@@ -21,6 +21,7 @@ node scripts/design-check.mjs      # token / icon / pointer / uppercase / portab
 | `src/parity.test.ts` | Hierarchy and cycle prevention, epic swimlane, timeline geometry and rows, quick find and highlighting, reactions, mentions, notifications |
 | `src/store.test.ts` | Load gating, serialize/decode round trip, an unreadable value is never overwritten, project keys, preferences |
 | `src/paths.test.ts` | Portable path expansion for the server half |
+| `src/sync.test.ts` | Cross-window sync: delivery to other windows, key and own-echo filtering, unsubscribe, a missing channel |
 | `tests/gui_smoke.test.mjs` | Headless smoke of the **built** bundle in happy-dom with a stub host. It checks the registrations and keybinds, renders the panel with the default columns, adds a card inline, makes an Alt+Arrow move with Undo, saves an edit with an assignment notification, starts a session (create, prompt, link, open tab), adds a column in settings, and renders the List and Timeline tabs |
 
 `bun test` runs both the `src/*.test.ts` unit tests and the smoke file. To run the smoke file on its own under

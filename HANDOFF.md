@@ -6,8 +6,14 @@ The Veyra (Ingenium) task board (`jtmb/veyra-monorepo@77dc53c`) has been ported 
 plugin. It is built under the binding plan `~/.opencode/plan/kanban-sidebar-plugin.md`, whose evidence is copied to
 veyra-core `docs/planning/`.
 
-- **State:** the pure logic and all views are written. The unit tests, typecheck and build pass. Live acceptance
-  results are recorded in the plan's evidence file.
+- **State:** all views are written. 135 tests pass, typecheck and build pass, and every live check in OpenCode
+  Desktop passes. The results are in veyra-core `docs/planning/operations/ws-kanban-20261122.md`.
+- **Defects found and fixed during the live checks:**
+  - stores disposed with their slot scope (they now open under the setup owner);
+  - a stale Undo overwriting later changes;
+  - command dialogs closing at once;
+  - Ctrl+Alt chords never reaching keybinds (Find card is now `mod+shift+j`);
+  - no live cross-window sync (`src/sync.ts`).
 - **Canonical upstream:** `https://github.com/jtmb/opencode-kanban` (private). veyra-core `plugins/kanban` is
   changed first, then pushed with `git subtree split --prefix plugins/kanban`.
 - **Owner decisions** (planning conversation, 2026-11-22):

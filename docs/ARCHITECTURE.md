@@ -19,6 +19,7 @@
 | `src/dnd.ts` | Drag threshold, drop index, drop → move, swimlane index mapping, keyboard moves | yes |
 | `src/notifications.ts`, `src/mentions.ts`, `src/quickfind.ts`, `src/timeline.ts` | Notifications, @mentions, quick find, timeline geometry | yes |
 | `src/store.ts` | Storage schema, project location, `boardHandle()` over a `Persisted`, preferences | yes |
+| `src/sync.ts` | Cross-window sync over a `BroadcastChannel` (publish / subscribe, own-echo filter) | yes |
 | `src/ui/*.tsx` | Solid views using host `ctx.ui` components and `--v2-*` tokens | no |
 
 ## Storage
@@ -30,8 +31,17 @@
   - Unreadable text, or a newer format, is reported and never overwritten. The panel offers "Export raw JSON" and,
     after you confirm, "Start an empty board".
 - **Preferences.** Density, swimlane and list sort live in the declared `Store.global` `prefs`.
-- **Synced across windows.** The host syncs both stores across windows, and the window re-reads the reactive
-  `value`.
+- **Persisted by the host, synced by the plugin.** On Desktop 2.3.2 the host persists every write, but a window
+  that already loaded a value does not see another window's later write until it reloads (verified live on
+  2026-11-22). So `src/sync.ts` sends each board and preferences write over a `BroadcastChannel`
+  (`opencode-kanban`), and the other windows apply it. All app windows share one origin. If the channel is
+  missing, sync degrades to "visible after reload".
+- **Stores are opened under the setup owner.** A store opened inside a slot or panel scope is disposed with that
+  scope and never loads again. `openBoard` therefore opens each project's store once, under the plugin's setup
+  owner (`setRootOwner`), and caches the handle per window.
+- **Dialogs from commands run outside the request effect.** Commands hand requests to the panel. Because a dialog
+  belongs to the scope that opened it, the panel opens the dialog in a microtask. That stops re-running the effect
+  from closing it.
 
 Every mutation is a pure `Board → Board` function applied through `Controller.commit`. That function writes the
 store, shows a success or error toast, and, for moves and deletes, an Undo toast that writes the previous board
