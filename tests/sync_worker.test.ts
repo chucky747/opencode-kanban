@@ -1064,4 +1064,3 @@ test("a wrong repository, a public repository and a newer schema report on the f
     } finally { await f.worker.stop() }
   }
 }))
-

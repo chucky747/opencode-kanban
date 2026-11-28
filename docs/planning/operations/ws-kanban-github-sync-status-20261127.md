@@ -259,4 +259,3 @@ The rebuilt `dist/gui-experimental.cjs` SHA-256 is `B98EFC6110B1FD023383F8269E70
   built-GUI fixture and the live read-only probes are the evidence here.
 
 No commit, push, service restart, config, permission or memory change happened in this workstream.
-
