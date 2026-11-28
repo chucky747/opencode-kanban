@@ -1,20 +1,60 @@
 {
   "notes": {
-    "owner-decisions": {
-      "applied": "2026-11-23T04:22:26+00:00",
-      "note_sha256": "9a7b087b200a12ab7ef467bc42cec263dd47d292c9f753a6659e64c5cff39ad5",
+    "board-on-server": {
+      "applied": "2026-11-28T18:02:58+00:00",
+      "note_sha256": "525c96febb766e81e1198b30d0acadb4ab01361e27945432a7911f12cef3b0cd",
       "origin": "user-instruction",
       "review": {
         "basis": "user-instruction",
-        "recorded": "2026-11-23T04:22:26+00:00",
-        "reference": "planning conversation 2026-11-22; sources re-pointed to stable docs"
+        "recorded": "2026-11-28T18:02:58+00:00",
+        "reference": "2026-11-28 consolidation: 2026-11-25 server-board decision; sources re-verified against current source, storage claim marked superseded"
       },
       "sources": {
-        "docs/ARCHITECTURE.md": "18c67176c0b5de9372b48bb908a21662408922ec973ec86c82b4a95cecbd0de2",
+        "docs/ARCHITECTURE.md": "b2b10970561dc2362389570f6192ec7e3562525efd542071d029c4d105864a26",
+        "src/rpc.ts": "b1f246cc318fe47411b98f72a4bf517d7909011d070a0729991855ce1f809ecf",
+        "src/server-store.ts": "c5b563586b285c80066ab2038ce8110308fb42a181cc4d718ed286332bbaf446",
+        "src/tools.ts": "767eb3546d3a3c5e712a45c3688b85717d59157170c0c27d83455fd7c994e03d"
+      },
+      "updated": "2026-11-25",
+      "verified": "2026-11-28"
+    },
+    "github-sync": {
+      "applied": "2026-11-28T18:04:38+00:00",
+      "note_sha256": "f09a0cdb9fa3266dec5b54c754f6acafe40b22313239b92775e75e3948bd9c3f",
+      "origin": "user-instruction",
+      "review": {
+        "basis": "user-instruction",
+        "recorded": "2026-11-28T18:04:38+00:00",
+        "reference": "2026-11-28 consolidation: note content unchanged; sources re-verified against current source"
+      },
+      "sources": {
+        "docs/ARCHITECTURE.md": "b2b10970561dc2362389570f6192ec7e3562525efd542071d029c4d105864a26",
+        "src/sync/config.ts": "d04e204a569faad7a81619b1416956c7852814c18ef4486c00263d497f8f819e",
+        "src/sync/github.ts": "04a3bbc01c45833c75cb1b93fb17039cf3842f8c6cc234929c8dda5841ab2448",
+        "src/sync/receipts.ts": "395e9929cc67904d1c77107846415e61fedbe90899c6527f2fbdf915d7aef823",
+        "src/sync/settings-store.ts": "1c85ba17b4b70f4c5bf1b76ee5f4b80eb7be8ba65c68f430889174469ca69f51",
+        "src/sync/worker.ts": "7377dfef1db96526df9b379e3a24f698b768550a2051b0ed6ab687d30f1e0a17",
+        "src/ui/github-settings.tsx": "202e33411d6f7f8f5f8eb3d8c359c7541d8b7d0a76e68e3583bfb1309a653c91",
+        "src/ui/github-sync.tsx": "583166aac4f88b9c24c9e08fbfd9f4ad00e66d49a30fcbfe5a781970f5ccd10f"
+      },
+      "updated": "2026-11-27",
+      "verified": "2026-11-27"
+    },
+    "owner-decisions": {
+      "applied": "2026-11-28T18:02:58+00:00",
+      "note_sha256": "ac9f8e3acd65c97c63f54e62302661b7b3843edebe01a122451c1a29758fb969",
+      "origin": "user-instruction",
+      "review": {
+        "basis": "user-instruction",
+        "recorded": "2026-11-28T18:02:58+00:00",
+        "reference": "2026-11-28 consolidation: 2026-11-25 server-board decision; sources re-verified against current source, storage claim marked superseded"
+      },
+      "sources": {
+        "docs/ARCHITECTURE.md": "b2b10970561dc2362389570f6192ec7e3562525efd542071d029c4d105864a26",
         "docs/PORTING.md": "5031410096c0e99ed9c12e51f265cb8d5c28741017158ac7e2d149d37151c885"
       },
-      "updated": "2026-11-22",
-      "verified": "2026-11-22"
+      "updated": "2026-11-28",
+      "verified": "2026-11-28"
     }
   },
   "version": 1

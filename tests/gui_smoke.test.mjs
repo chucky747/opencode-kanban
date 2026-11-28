@@ -1,6 +1,6 @@
 // Headless smoke test of the real dist/gui-experimental.cjs against a stub host (happy-dom).
 // It proves the bundle's setup registers its entry points and that the panel renders and
-// round-trips cards through storage. It does not replace the live Desktop checks.
+// round-trips cards through a fake RPC transport backed by the real server board.
 // Run: node --test tests/gui_smoke.test.mjs   (after `npx --yes bun run build`)
 import { afterEach, test } from "node:test"
 import assert from "node:assert/strict"
@@ -8,8 +8,19 @@ import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { Schema } from "effect"
+import { Rpc } from "@opencode/plugin/rpc"
+import { createServer } from "vite"
 
 const here = dirname(fileURLToPath(import.meta.url))
+const loader = await createServer({
+  root: resolve(here, ".."), configFile: false, server: { middlewareMode: true, ws: false, watch: null },
+  optimizeDeps: { noDiscovery: true },
+})
+const model = await loader.ssrLoadModule("/src/model.ts")
+const { serverBoard } = await loader.ssrLoadModule("/src/server-board.ts")
+const registration = await loader.ssrLoadModule("/src/registration.ts").finally(() => loader.close())
+const { emptyBoard, encodeBoard } = model
 const require = createRequire(import.meta.url)
 const solid = require("solid-js/dist/solid.cjs")
 const main = require.resolve("solid-js")
@@ -39,7 +50,8 @@ const el = (tag, attrs = {}, ...children) => {
 const ui = {
   Icon: (p) => el("span", { "data-icon": p.name }),
   Button: (p) => {
-    const b = el("button", { "data-variant": p.variant ?? "neutral" }, p.children)
+    const b = el("button", { "data-variant": p.variant ?? "neutral" })
+    web.insert(b, () => p.children)
     solid.createEffect(() => (b.disabled = !!(p.disabled || p.busy)))
     b.addEventListener("click", (e) => !b.disabled && p.onClick?.(e))
     return b
@@ -81,10 +93,32 @@ const ui = {
     return i
   },
   Select: (p) => {
-    const s = el("select", { "aria-label": p.label }, ...p.options.map((o) => el("option", { value: o.value }, o.label)))
-    solid.createEffect(() => (s.value = p.value ?? ""))
+    const s = el("select", { "aria-label": p.label })
+    solid.createEffect(() => {
+      s.replaceChildren(el("option", { value: "" }, p.placeholder), ...p.options.map((o) => el("option", { value: o.value }, o.label)))
+      s.value = p.value ?? ""
+      s.disabled = !!p.disabled
+    })
     s.addEventListener("change", () => p.onChange(s.value))
     return s
+  },
+  SettingsLayout: (p) => {
+    const layout = el("div", { "data-settings": p.title })
+    web.insert(layout, () => p.children)
+    return layout
+  },
+  SettingsSection: (p) => {
+    const section = el("section", { "aria-label": p.title })
+    web.insert(section, () => p.children)
+    return section
+  },
+  SettingsRow: (p) => {
+    const row = el("div", { "data-action": p.id }, p.title)
+    const copy = el("span"), controls = el("span")
+    row.append(copy, controls)
+    web.insert(copy, () => p.description)
+    web.insert(controls, () => p.children)
+    return row
   },
   Markdown: (p) => el("div", { "data-markdown": "" }, () => p.text),
   Code: (p) => el("pre", {}, p.content),
@@ -95,22 +129,173 @@ afterEach(() => {
   for (const dispose of disposers.splice(0).reverse()) dispose()
 })
 
-function harness(swarm) {
+const sampleConfig = {
+  version: 1, boardId: "board-id1", repo: { id: "123", nameWithOwner: "test/board" }, branch: "main",
+  path: "board.json", mode: "join", intervalMs: 30000, paused: false, replica: { name: "Desktop" },
+}
+function harness(swarm, { missingServer = false, legacyDoc, serverDoc, syncStatus, conflicts = [],
+  configured = false, allowOwner = true, approve = true, previewError, session: sessionOption,
+  acceptDestinations, refuseDestination = false, serverRefusal = false, diagnostic = undefined,
+  desktop = true, accessDenial, projectRows = [] } = {}) {
   document.body.innerHTML = ""
+  const observers = new Set()
+  class FakeResizeObserver {
+    constructor(callback) {
+      this.callback = callback
+      observers.add(this)
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {
+      observers.delete(this)
+    }
+  }
+  globalThis.ResizeObserver = FakeResizeObserver
   const toasts = []
   const tabsOpened = []
   const prompts = []
+  const syncRequests = []
+  const settingsCalls = []
+  const settingsPages = []
+  const accessChecks = []
+  const confirms = []
+  const alerts = []
+  let saved = configured ? structuredClone(sampleConfig) : undefined
   const stores = new Map()
-  const reg = { panels: [], commands: [], slots: [], menus: [] }
+  let legacyOpens = 0
+  let legacyImports = 0
+  const reg = { panels: [], commands: [], slots: [], menus: [], settings: [] }
   const mkStore = (initial) => {
     const [v, setV] = solid.createSignal(initial)
     return { get value() { return v() }, ready: () => true, update(fn) { const d = structuredClone(v()); fn(d); setV(d) }, set: setV }
   }
   const dialogs = []
+  const destinationLog = []
+  const reads = []
+  function fakeServer(id, projectID) {
+    const entries = new Map()
+    if (id === "sidecar" && serverDoc !== undefined) entries.set(`board.${projectID}`, serverDoc)
+    const listeners = new Set()
+    const statusListeners = new Set()
+    let status = syncStatus ?? { state: "off", lastCheckAt: null, nextRetryAt: null, pending: 0, conflicts: 0 }
+    const board = serverBoard({
+      get: async (key) => entries.get(key),
+      set: async (key, value) => { entries.set(key, value) },
+    }, async (data) => {
+      for (const handler of listeners) handler({ data })
+    })
+    return {
+      id, board, entries, listeners,
+      setSyncStatus(next, key = projectID) {
+        if (key === projectID) status = next
+        for (const handler of statusListeners) handler({ data: { projectID: key, status: next } })
+      },
+      client: {
+        project: { list: async () => projectRows },
+        rpc(definition) {
+          assert.equal(definition.id, "opencode-kanban.server")
+          if (missingServer) throw new Error("RPC plugin not found")
+          function checkDestination(sessionID, options) {
+            assert.equal(sessionID, id === "sidecar" ? "ses_a" : "ses_pi")
+            const directory = options?.location?.directory
+            const allowed = acceptDestinations ?? [id === "sidecar" ? "C:/work/proj-a" : "/work/remote-project"]
+            destinationLog.push({ server: id, directory })
+            if (refuseDestination || !allowed.includes(directory)) {
+              if (serverRefusal) {
+                throw new Error(registration.refusalText({
+                  chat: { projectID: "a", directory: "C:/work/scheduled" },
+                  bound: { projectID: "b", directory: "C:/work/opencode" },
+                  entries: [{ package: "C:/plugins/kanban" }, { package: "C:/plugins/orchestration-plugin" }],
+                }))
+              }
+              throw new Error("The selected session does not belong to the RPC destination project.")
+            }
+          }
+          return {
+            read: ({ sessionID }, options) => {
+              reads.push(options?.location?.directory)
+              checkDestination(sessionID, options)
+              return board.read(projectID)
+            },
+            diagnose: ({ sessionID }, options) => {
+              // Deliberately unguarded, exactly like the server method: it answers for a cross-project chat.
+              reads.push(options?.location?.directory)
+              assert.equal(sessionID, "ses_a")
+              return diagnostic ?? {
+                chat: { projectID: "a", directory: "C:/work/proj-a" },
+                plugin: { projectID: "a", directory: "C:/work/proj-a" },
+                chatProjectKey: "a", pluginProjectKey: "a", match: true, failed: [],
+                registration: { status: "present", found: ["opencode-kanban", "orchestration-plugin"] },
+                entries: [], report: "Kanban diagnostic\nboard key: \"a\" — match",
+              }
+            },
+            upload: ({ sessionID, doc }, options) => { checkDestination(sessionID, options); return board.upload(projectID, doc) },
+            importLegacy: ({ sessionID, doc }, options) => {
+              checkDestination(sessionID, options)
+              legacyImports++
+              return board.importLegacy(projectID, doc)
+            },
+            mutate: ({ sessionID, op }, options) => {
+              checkDestination(sessionID, options)
+              if (op.change.kind === "resolveSyncConflict") syncRequests.push({ resolve: op })
+              return board.mutate({ projectID, actor: op.actor }, op.change, op.version)
+            },
+            syncStatus: async ({ sessionID }, options) => { checkDestination(sessionID, options); return { projectID, status } },
+            syncInfo: async ({ sessionID }, options) => {
+              checkDestination(sessionID, options)
+              return { projectID, config: id === "sidecar" ? saved : undefined, bound: !!saved }
+            },
+            syncPreview: async ({ sessionID, draft }, options) => {
+              checkDestination(sessionID, options)
+              settingsCalls.push({ preview: draft ?? null })
+              if (previewError) throw new Error(previewError)
+              return { projectID, preview: { config: saved ?? sampleConfig, connected: true, private: true, writeAccess: "verified",
+                account: "fixture", head: "a".repeat(40), remotePresent: !!saved, version: 0, localEmpty: true, quarantine: 0,
+                local: { cards: 0, comments: 0 }, excluded: { sessionLinks: 0, commentSessions: 0, notifications: 0, rewrittenTexts: 0 } } }
+            },
+            syncReload: async ({ sessionID }, options) => { checkDestination(sessionID, options); return { projectID, status } },
+            syncDisconnect: async ({ sessionID }, options) => {
+              checkDestination(sessionID, options); assert.equal(saved, undefined)
+              settingsCalls.push({ disconnect: projectID }); return { projectID, status }
+            },
+            syncBind: async ({ sessionID }, options) => {
+              checkDestination(sessionID, options); assert.ok(saved)
+              settingsCalls.push({ bind: projectID }); return { projectID, status }
+            },
+            syncConflicts: async ({ sessionID }, options) => {
+              checkDestination(sessionID, options)
+              return { projectID, conflicts, version: (await board.read(projectID)).version ?? 0 }
+            },
+            syncNow: async ({ sessionID }, options) => {
+              checkDestination(sessionID, options)
+              syncRequests.push({ sessionID })
+              return { projectID, status }
+            },
+            events: { on(name, handler, { signal }) {
+              assert.ok(["changed", "syncChanged"].includes(name))
+              const handlers = name === "changed" ? listeners : statusListeners
+              handlers.add(handler)
+              const remove = () => handlers.delete(handler)
+              signal.addEventListener("abort", remove, { once: true })
+              return remove
+            } },
+          }
+        },
+        session: { async list({ project }) {
+          if (project === "b" && id === "pi") return { data: [{ id: "ses_pi", projectID: "b" }] }
+          return { data: [] }
+        } },
+      },
+    }
+  }
+  const local = fakeServer("sidecar", "a")
+  const remote = fakeServer("pi", "b")
   const server = {
-    id: "sidecar",
+    ...local,
     client: {
+      ...local.client,
       session: {
+        ...local.client.session,
         async create(input) { prompts.push({ create: input }); return { id: "ses_test1" } },
         async prompt(input) { prompts.push({ prompt: input }) },
       },
@@ -121,6 +306,7 @@ function harness(swarm) {
   const ctx = {
     id: "opencode-kanban",
     options: { user: "me" },
+    client: server.client,
     stores: { prefs: mkStore({ json: "{}" }), index: mkStore({ json: "{}" }) },
     use: (token) => {
       assert.equal(token.id, "opencode-swarm.nodes")
@@ -128,15 +314,47 @@ function harness(swarm) {
     },
     storage: {
       store(key, opts) {
+        legacyOpens++
         const k = `${key}|${opts.scope.server}|${opts.scope.directory}`
-        if (!stores.has(k)) stores.set(k, mkStore(structuredClone(opts.initial)))
+        const initial = legacyDoc === undefined ? opts.initial : { doc: legacyDoc }
+        if (!stores.has(k)) stores.set(k, mkStore(structuredClone(initial)))
         return stores.get(k)
       },
     },
-    servers: { get: (id) => (id === "sidecar" ? server : undefined), list: () => [server] },
-    sessions: { current: () => session },
+    servers: { get: (id) => id === "sidecar" ? server : id === "pi" ? remote : undefined, list: () => [server, remote] },
+    sessions: { current: () => session, list: () => [session, remoteSession] },
     screen: { current: () => undefined },
-    layout: { open() {}, state: () => "open", draft() {} },
+    layout: { open() {}, state: () => "open", draft() {}, settings: (id) => settingsPages.push(id) },
+    desktop: desktop ? {} : undefined,
+    main(token) {
+      assert.equal(token.id, "opencode-kanban.settings")
+      const shape = (value) => {
+        assert.equal(value.server, "sidecar")
+        assert.equal(value.sessionID, "ses_a")
+        assert.equal(value.projectID, "a")
+      }
+      const check = (value) => {
+        shape(value)
+        if (!allowOwner) throw new Error("Not allowed")
+      }
+      return {
+        async access(value) {
+          shape(value)
+          accessChecks.push({ sessionID: value.sessionID, projectID: value.projectID })
+          return allowOwner ? {
+            owner: true, code: "owner", failed: "none",
+            reason: "This Desktop profile owns this project and can change its sync settings.",
+          } : accessDenial ?? {
+            owner: false, code: "no-endpoint", failed: "endpoint", detail: 'serverEndpoints.get("sidecar") returned nothing',
+            reason: "This Desktop profile cannot change this project's sync settings: Desktop has not registered this computer's own server yet. Wait a moment, then use Check again. The board, sync status and conflict review still work here.",
+          }
+        },
+        async read(value) { check(value); return [] },
+        async writeProject(value) { check(value); settingsCalls.push({ write: value }); saved = value.config; return true },
+        async removeProject(value) { check(value); settingsCalls.push({ remove: value }); saved = undefined; return true },
+        async backup(value) { check(value); settingsCalls.push({ backup: value }); return "fixture-backup.json" },
+      }
+    },
     tabs: { open: (s, o) => tabsOpened.push({ s, o }) },
     toast: { show: (t) => (toasts.push(t), { dismiss() {} }) },
     dialogs: {
@@ -148,8 +366,8 @@ function harness(swarm) {
         dialogs.push(box)
         return handle
       },
-      confirm: async () => true,
-      alert: async () => {},
+      confirm: async (options) => { confirms.push(options); return approve },
+      alert: async (options) => { alerts.push(options) },
       select: async (o) => o.options[0]?.value,
     },
     system: { copy: async () => {}, save: async () => true, openExternal() {} },
@@ -161,9 +379,13 @@ function harness(swarm) {
       if (kind.kind === "command") reg.commands.push(value)
       if (kind.kind === "slot") reg.slots.push(value)
       if (kind.kind === "menu-item") reg.menus.push(value)
+      if (kind.kind === "settings-page") reg.settings.push(value)
     },
   }
-  const session = { key: "sidecar\nses_a", id: "ses_a", server, directory: "C:/work/proj-a", project: { worktree: "C:/work/proj-a" } }
+  const session = sessionOption
+    ? { ...sessionOption, server }
+    : { key: "sidecar\nses_a", id: "ses_a", server, directory: "C:/work/proj-a", project: { worktree: "C:/work/proj-a" } }
+  const remoteSession = { key: "pi\nses_pi", id: "ses_pi", server: remote, directory: "/work/remote-project" }
   const hostGui = {
     Plugin: { define: (v) => v },
     Store: { global: (_s, initial) => ({ initial }) },
@@ -172,11 +394,15 @@ function harness(swarm) {
     Slot: { kind: "slot" },
     Contract: { define: (id) => ({ id }) },
     MenuItem: { kind: "menu-item" },
+    SettingsPage: { kind: "settings-page" },
+    Ipc: { define: (spec) => ({ id: spec.id, spec }) },
   }
   const source = readFileSync(resolve(here, "../dist/gui-experimental.cjs"), "utf8")
   const mod = { exports: {} }
+  const deniedNode = new Proxy({}, { get: (_target, key) => { throw new Error(`Renderer touched Node API: ${String(key)}`) } })
   const req = (id) =>
-    id === "@opencode/plugin/gui" ? hostGui : id === "solid-js" ? solid : id === "solid-js/web" ? web : id === "effect" ? { Schema: new Proxy({}, { get: () => (...a) => a[0] }) } : require(id)
+    id === "@opencode/plugin/gui" ? hostGui : id === "solid-js" ? solid : id === "solid-js/web" ? web :
+      id === "effect" ? { Schema } : id === "@opencode/plugin/rpc" ? { Rpc } : id.startsWith("node:") ? deniedNode : require(id)
   new Function("exports", "require", "module", source)(mod.exports, req, mod)
   let root
   solid.createRoot((dispose) => {
@@ -186,13 +412,317 @@ function harness(swarm) {
   })
   const mount = el("div")
   document.body.append(mount)
-  disposers.push(web.render(() => reg.panels[0].render({ session, tab: { id: "main" }, screen: {} }), mount))
-  const boardDoc = () => JSON.parse([...stores.values()][0]?.value.doc || "{}")
-  return { ctx, reg, mount, toasts, tabsOpened, prompts, boardDoc, dialogs, root }
+  const openPanel = (element = mount) => web.render(() => reg.panels[0].render({ session, tab: { id: "main" }, screen: {} }), element)
+  let closePanel = openPanel()
+  disposers.push(() => closePanel())
+  const boardDoc = () => JSON.parse(server.entries.get("board.a")?.doc || "{}")
+  return {
+    ctx, reg, mount, toasts, tabsOpened, prompts, boardDoc, dialogs, root, server, stores, syncRequests, settingsCalls, settingsPages, confirms,
+    reads, destinationLog, alerts, accessChecks,
+    openSettings: () => {
+      const page = el("div")
+      document.body.append(page)
+      disposers.push(web.render(() => reg.settings[0].render({}), page))
+      return page
+    },
+    openSecondPanel: () => {
+      const second = el("div")
+      document.body.append(second)
+      disposers.push(openPanel(second))
+      return second
+    },
+    legacyOpens: () => legacyOpens, legacyImports: () => legacyImports,
+    reopen: () => { closePanel(); mount.replaceChildren(); closePanel = openPanel() },
+    resize: (width) => {
+      for (const observer of observers) observer.callback([{ contentRect: { width } }], observer)
+    },
+  }
 }
 
 const flush = () => new Promise((r) => setTimeout(r, 30))
 const byText = (root, tag, text) => [...root.querySelectorAll(tag)].find((n) => n.textContent.trim() === text)
+const selectOption = (element, value) => { element.value = value; element.dispatchEvent(new Event("change")) }
+
+test("native GitHub Sync page uses the Board target, owner IPC and read-only connection testing", async () => {
+  const h = harness(undefined, { configured: true, syncStatus: { state: "connected", lastCheckAt: 1, nextRetryAt: null, pending: 2, conflicts: 0 } })
+  assert.equal(h.reg.settings[0].id, "github-sync")
+  assert.match(h.reg.settings[0].entries[0].keywords, /github/)
+  // Opening Settings by search alone does not choose the active chat.
+  const fromSearch = h.openSettings()
+  assert.equal(fromSearch.querySelector('[aria-label="OpenCode project"]').value, "")
+  assert.equal(byText(fromSearch, "button", "Test connection"), undefined)
+  await flush()
+  h.mount.querySelector("[data-kb-sync-placement]").click()
+  const page = h.openSettings()
+  await flush()
+  assert.deepEqual([...page.querySelectorAll("section[aria-label]")].map((n) => n.getAttribute("aria-label")),
+    ["Project", "Connection", "Connect", "Automatic sync", "Status and recovery"])
+  assert.equal(page.querySelector('[aria-label="OpenCode project"]').value, "sidecar\nc:/work/proj-a")
+  assert.equal(page.querySelector('[aria-label="GitHub repository"]'), null)
+  assert.equal(page.querySelector('[aria-label="Git branch"]'), null)
+  byText(page, "button", "Test connection").click()
+  await flush()
+  assert.deepEqual(h.settingsCalls, [{ preview: null }])
+  assert.match(page.textContent, /Write access verified/)
+  const interval = page.querySelector('[aria-label="Check interval"]')
+  assert.deepEqual([...interval.options].map((option) => option.value).filter(Boolean), ["15000", "30000", "60000", "120000", "300000"])
+  selectOption(interval, "60000")
+  await flush()
+  assert.equal(h.settingsCalls.at(-1).write.config.intervalMs, 60000)
+  byText(page, "button", "Pause").click()
+  await flush()
+  assert.equal(h.settingsCalls.at(-1).write.config.paused, true)
+  byText(page, "button", "Resume").click()
+  await flush()
+  assert.equal(h.settingsCalls.at(-1).write.config.paused, false)
+  assert.deepEqual(h.settingsCalls.at(-1).write.config.replica, { name: "Desktop" })
+  assert.doesNotMatch(JSON.stringify(h.settingsCalls), /token|password|authorization/i)
+  byText(page, "button", "Disconnect").click()
+  await flush()
+  assert.match(h.confirms.at(-1).description, /pending changes and backups.*history stays intact/)
+  assert.deepEqual(h.settingsCalls.slice(-2), [{ remove: { server: "sidecar", sessionID: "ses_a", projectID: "a" } }, { disconnect: "a" }])
+})
+
+test("native settings hide owner controls for remote and denied projects; disconnect cancellation does not write", async () => {
+  const denied = harness(undefined, { configured: true, allowOwner: false })
+  const page = denied.openSettings()
+  const pick = page.querySelector('[aria-label="OpenCode project"]')
+  selectOption(pick, "pi\n/work/remote-project")
+  await flush()
+  assert.match(page.textContent, /cannot change this project's sync settings/)
+  assert.match(page.textContent, /served by a remote OpenCode server/)
+  assert.equal(page.querySelector('[role="status"]').dataset.kbSyncAccess, "not-sidecar")
+  assert.equal(byText(page, "button", "Test connection"), undefined)
+  selectOption(pick, "sidecar\nc:/work/proj-a")
+  await flush()
+  assert.match(page.textContent, /cannot change this project's sync settings/)
+  assert.match(page.textContent, /has not registered this computer's own server/)
+  assert.equal(page.querySelector('[role="status"]').dataset.kbSyncAccess, "no-endpoint")
+  assert.equal(byText(page, "button", "Disconnect"), undefined)
+  assert.deepEqual(denied.settingsCalls, [])
+  assert.deepEqual(denied.accessChecks, [{ sessionID: "ses_a", projectID: "a" }])
+  const cancelled = harness(undefined, { configured: true, approve: false })
+  await flush()
+  cancelled.mount.querySelector("[data-kb-sync-placement]").click()
+  const selected = cancelled.openSettings()
+  await flush()
+  byText(selected, "button", "Disconnect").click()
+  await flush()
+  assert.equal(cancelled.confirms.length, 1)
+  assert.deepEqual(cancelled.settingsCalls, [])
+})
+
+test("an isolated profile names the failed ownership check, hides owner controls and keeps the read path", async () => {
+  const h = harness(undefined, { configured: true, desktop: false })
+  await flush()
+  h.mount.querySelector("[data-kb-sync-placement]").click()
+  const page = h.openSettings()
+  await flush()
+  const status = page.querySelector('[role="status"]')
+  assert.match(status.textContent, /not running inside OpenCode Desktop/)
+  assert.equal(status.dataset.kbSyncAccess, "not-desktop")
+  assert.equal(byText(page, "button", "Test connection"), undefined)
+  assert.equal(byText(page, "button", "Disconnect"), undefined)
+  assert.equal(h.accessChecks.length, 0, "no Desktop main process is asked")
+  const sections = [...page.querySelectorAll("section[aria-label]")].map((n) => n.getAttribute("aria-label"))
+  assert.deepEqual(sections, ["Project", "Connection", "Connect", "Automatic sync", "Status and recovery"])
+  assert.ok(page.querySelector('[data-action="kanban-sync-status"]'), "sync status still renders")
+  assert.ok(page.querySelector('[data-action="kanban-sync-conflicts"]'), "conflict review still renders")
+  const details = page.querySelector("details[data-kb-sync-diagnostic]")
+  assert.match(details.textContent, /not-desktop · ctx\.desktop: this window has no Desktop main process/)
+})
+
+test("a refused host call says so, records the check and HTTP status, and offers a retry without credentials", async () => {
+  const accessDenial = {
+    owner: false, code: "session-refused", failed: "response", detail: "HTTP 401 from 127.0.0.1:4096",
+    reason: "The desktop host refused the ownership check: Desktop's own server did not confirm this chat, so writes are disabled rather than failing later. The board, sync status and conflict review still work here.",
+  }
+  const h = harness(undefined, { configured: true, allowOwner: false, accessDenial })
+  await flush()
+  h.mount.querySelector("[data-kb-sync-placement]").click()
+  const page = h.openSettings()
+  await flush()
+  assert.match(page.textContent, /The desktop host refused the ownership check/)
+  assert.equal(page.querySelector('[role="status"]').dataset.kbSyncAccess, "session-refused")
+  const details = page.querySelector("details[data-kb-sync-diagnostic]")
+  assert.match(details.textContent, /session-refused · response: HTTP 401 from 127\.0\.0\.1:4096/)
+  assert.doesNotMatch(details.textContent, /authorization|bearer|token|password|ghp_|github_pat_[A-Za-z0-9_]+/i)
+  const before = h.accessChecks.length
+  byText(page, "button", "Check again").click()
+  await flush()
+  assert.equal(h.accessChecks.length, before + 1, "Check again re-runs only the ownership check")
+  assert.deepEqual(h.settingsCalls, [])
+})
+
+test("Test connection displays the unsupported shared-board message unchanged", async () => {
+  const previewError = "Unsupported shared-board format. Update the Kanban plugin on every computer. Nothing was published."
+  const h = harness(undefined, { configured: true, previewError })
+  await flush()
+  h.mount.querySelector("[data-kb-sync-placement]").click()
+  const page = h.openSettings()
+  await flush()
+  byText(page, "button", "Test connection").click()
+  await flush()
+  assert.ok(page.textContent.includes(previewError))
+  assert.deepEqual(h.settingsCalls, [{ preview: null }])
+})
+
+test("native seed previews and backs up before confirmation, then writes only its approved settings", async () => {
+  const h = harness()
+  await flush()
+  h.mount.querySelector("[data-kb-sync-placement]").click()
+  const page = h.openSettings()
+  await flush()
+  const repo = page.querySelector('[aria-label="GitHub repository"]')
+  repo.value = "https://github.com/test/board"
+  repo.dispatchEvent(new Event("input"))
+  byText(page, "button", "Test connection").click()
+  await flush()
+  assert.deepEqual(h.settingsCalls, [{ preview: { repository: "test/board", branch: "" } }])
+  byText(page, "button", "Seed").click()
+  await flush()
+  assert.match(h.confirms.at(-1).description, /test\/board.*No remote document.*backup: fixture-backup.json/)
+  assert.deepEqual(h.settingsCalls.map((call) => Object.keys(call)[0]), ["preview", "preview", "backup", "write", "bind"])
+  assert.equal(h.settingsCalls[2].backup.version, 0)
+  assert.deepEqual(h.settingsCalls[3].write.config, { ...sampleConfig, mode: "seed", approval: { head: "a".repeat(40), version: 0 } })
+})
+
+test("the Board GitHub status is one icon-only control that opens native settings at 320/500/790px", async () => {
+  const status = { state: "connected", lastCheckAt: 1, nextRetryAt: null, pending: 2, conflicts: 1 }
+  const h = harness(undefined, { configured: true, syncStatus: status, conflicts: [{
+    id: "conflict-1", canReapply: true, entity: { kind: "card", id: "card-1" },
+    field: "title", actor: "Peer", reason: "Changed", kept: "<b>First</b>", attempted: "Second",
+  }] })
+  await flush()
+  for (const [width, placement] of [[320, "toolbar"], [500, "toolbar"], [790, "header"]]) {
+    h.resize(width)
+    const control = h.mount.querySelector(`[data-kb-sync-placement="${placement}"]`)
+    assert.ok(control, `${width}px: ${placement}`)
+    assert.equal(h.mount.querySelectorAll("[data-kb-sync-placement]").length, 1)
+    assert.equal(control.textContent.trim(), "1", "only the positive conflict count is text")
+    assert.doesNotMatch(control.textContent, /pending|Connected|Sync now/)
+    assert.ok(h.mount.querySelector('button[aria-label="Board settings"]'), "the gear stays")
+    control.click()
+    await flush()
+  }
+  assert.deepEqual(h.settingsPages, ["github-sync", "github-sync", "github-sync"])
+  assert.equal(byText(h.mount, "button", "Sync now"), undefined, "Sync now is not in the Board header")
+  const page = h.openSettings()
+  await flush()
+  assert.ok(byText(page, "button", "Sync now"), "Sync now stays in Settings")
+  byText(page, "button", "Sync now").click()
+  await flush()
+  assert.deepEqual(h.syncRequests, [{ sessionID: "ses_a" }])
+  byText(page, "button", "Review conflicts").click()
+  await flush()
+  const review = page.querySelector('section[aria-label="Sync conflicts"]')
+  assert.match(review.textContent, /<b>First<\/b>/)
+  assert.equal(review.querySelector("b"), null, "a remote conflict label is never rendered as markup")
+  byText(review, "button", "Reapply").click()
+  await flush()
+  assert.deepEqual(h.syncRequests.at(-1).resolve.change, { kind: "resolveSyncConflict", id: "conflict-1", action: "reapply" })
+  const retry = { ...status, state: "error", nextRetryAt: 9_000 }
+  h.server.setSyncStatus(retry, "another-project")
+  assert.equal(h.mount.querySelector("[data-kb-sync-placement]").dataset.kbSyncState, "connected",
+    "a foreign project event never changes this Board")
+  h.server.setSyncStatus(retry)
+  const warning = h.mount.querySelector("[data-kb-sync-placement]")
+  assert.equal(warning.dataset.kbSyncState, "error")
+  assert.equal(warning.dataset.kbSyncIcon, "warning")
+  assert.equal(warning.querySelector("[data-icon]").dataset.icon, "warning")
+  assert.match(warning.getAttribute("aria-label"), /Error.*1 conflict/)
+})
+
+test("the Board status does not churn on idle timestamps or pending counts and warns only with a positive conflict count", async () => {
+  const status = { state: "connected", lastCheckAt: 1, nextRetryAt: null, pending: 2, conflicts: 0 }
+  const h = harness(undefined, { syncStatus: status })
+  await flush()
+  const control = h.mount.querySelector("[data-kb-sync-placement]")
+  assert.equal(control.textContent, "")
+  assert.equal(control.dataset.kbSyncState, "connected")
+  assert.equal(control.dataset.kbSyncIcon, "github")
+  assert.equal(control.querySelector("[data-icon]").dataset.icon, "github")
+  assert.match(control.getAttribute("aria-label"), /GitHub Sync settings.*Connected/)
+  assert.equal(control.querySelector('[role="progressbar"]'), null)
+  const before = control.outerHTML
+  // Five idle checks would arrive with a new lastCheckAt (and here a pending count too).
+  for (let i = 0; i < 5; i++) {
+    h.server.setSyncStatus({ ...status, lastCheckAt: 10 + i, pending: i })
+    await flush()
+  }
+  assert.equal(control.outerHTML, before, "no text node or attribute changes on idle checks")
+  assert.equal(control.textContent, "")
+
+  h.server.setSyncStatus({ ...status, state: "paused" })
+  await flush()
+  assert.equal(control.dataset.kbSyncState, "paused")
+  assert.equal(control.dataset.kbSyncIcon, "github", "paused stays a muted GitHub mark")
+  assert.equal(control.textContent, "")
+
+  h.server.setSyncStatus({ ...status, state: "needs-attention", conflicts: 2 })
+  await flush()
+  assert.equal(control.dataset.kbSyncState, "needs-attention")
+  assert.equal(control.dataset.kbSyncIcon, "warning")
+  assert.equal(control.querySelector("[data-icon]").dataset.icon, "warning")
+  assert.equal(control.textContent.trim(), "2")
+  assert.doesNotMatch(control.textContent, /pending|conflicts/i)
+  assert.match(control.getAttribute("aria-label"), /2 conflicts/)
+})
+
+test("a transient read race during a publish never turns the Board icon into a warning", async () => {
+  const status = { state: "connected", lastCheckAt: 1, nextRetryAt: null, pending: 1, conflicts: 0 }
+  const h = harness(undefined, { syncStatus: status })
+  await flush()
+  const control = h.mount.querySelector("[data-kb-sync-placement]")
+  const seen = []
+  // The sequence the fixed worker produces for a recovered race: an in-flight
+  // check, then the same connected state with only a newer check time. No
+  // needs-attention or error state is injected because none is emitted.
+  for (const next of [{ ...status, state: "syncing" }, { ...status, lastCheckAt: 2 }]) {
+    h.server.setSyncStatus(next)
+    await flush()
+    seen.push({ state: control.dataset.kbSyncState, icon: control.dataset.kbSyncIcon })
+    assert.equal(control.querySelector('[data-icon="warning"]'), null, "no warning mark at any point")
+    assert.equal(control.dataset.kbSyncIcon, "github")
+    assert.doesNotMatch(control.getAttribute("aria-label"), /Needs attention|Error/)
+  }
+  assert.deepEqual(seen, [{ state: "syncing", icon: "github" }, { state: "connected", icon: "github" }])
+  assert.equal(control.dataset.kbSyncState, "connected")
+  assert.equal(control.querySelector("[data-icon]").dataset.icon, "github")
+  assert.equal(control.textContent.trim(), "", "the pending count never becomes text")
+  assert.match(control.getAttribute("aria-label"), /GitHub Sync settings.*Connected/)
+})
+
+test("the Board status shows a spinner only while a sync is injected as in flight", async () => {
+  const status = { state: "connected", lastCheckAt: 1, nextRetryAt: null, pending: 0, conflicts: 0 }
+  const h = harness(undefined, { syncStatus: status })
+  await flush()
+  const control = h.mount.querySelector("[data-kb-sync-placement]")
+  h.server.setSyncStatus({ ...status, state: "syncing", pending: 1 })
+  await flush()
+  assert.equal(control.dataset.kbSyncState, "syncing")
+  assert.ok(control.querySelector('[role="progressbar"]'), "a real in-flight call shows the spinner")
+  assert.equal(control.textContent, "", "no pending count or text beside the spinner")
+  h.server.setSyncStatus({ ...status, lastCheckAt: 2 })
+  await flush()
+  assert.equal(control.querySelector('[role="progressbar"]'), null)
+  assert.equal(control.dataset.kbSyncState, "connected")
+})
+
+test("two mounted panels refresh their boards and sync status through the project events", async () => {
+  const status = { state: "connected", lastCheckAt: 1, nextRetryAt: null, pending: 0, conflicts: 0 }
+  const h = harness(undefined, { syncStatus: status })
+  const second = h.openSecondPanel()
+  await flush()
+  await h.server.board.mutate({ projectID: "a", actor: "Peer" }, { kind: "create", input: { title: "Both panels see this" } }, 0)
+  h.server.setSyncStatus({ ...status, state: "syncing", pending: 1 })
+  await flush()
+  for (const panel of [h.mount, second]) {
+    assert.match(panel.textContent, /Both panels see this/)
+    assert.equal(panel.querySelector("[data-kb-sync-placement]").dataset.kbSyncState, "syncing")
+    assert.ok(panel.querySelector("[data-kb-sync-placement] [role='progressbar']"))
+  }
+})
 
 test("setup registers the panel, menu item, four commands and two slots", () => {
   const h = harness()
@@ -226,6 +756,146 @@ test("the panel renders the four default columns and adds a card inline", async 
   assert.equal(h.boardDoc().cards.length, 1)
   assert.equal(h.boardDoc().cards[0].title, "Smoke card")
   assert.ok(h.mount.querySelector('[data-kb-card]'), "card rendered")
+})
+
+test("a server-side card appears in the mounted panel on its project event", async () => {
+  const h = harness()
+  await flush()
+  await h.server.board.mutate({ projectID: "a", actor: "agent" }, { kind: "create", input: { title: "Agent card" } }, 0)
+  await flush()
+  assert.match(h.mount.textContent, /Agent card/)
+  for (const fire of h.server.listeners) fire({ data: { projectID: "b", version: 2 } })
+  await flush()
+  assert.match(h.mount.textContent, /Agent card/)
+})
+
+test("missing server shows an unavailable board and never opens the old local store", async () => {
+  const h = harness(undefined, { missingServer: true })
+  await flush()
+  assert.match(h.mount.textContent, /Board unavailable/)
+  assert.equal(h.stores.size, 0)
+})
+
+test("a session whose project worktree differs from its own directory loads the board from its own directory", async () => {
+  const h = harness(undefined, {
+    session: {
+      key: "sidecar\nses_a", id: "ses_a", directory: "C:/work/scheduled",
+      location: { directory: "C:/work/scheduled" }, project: { id: "a", worktree: "C:/work/opencode" },
+    },
+    acceptDestinations: ["C:/work/scheduled"],
+  })
+  await flush()
+  assert.ok(h.mount.querySelector('[aria-label="Kanban board"]'), "the board renders")
+  assert.deepEqual(h.reads, ["C:/work/scheduled"], "the destination is the session's own location directory")
+  assert.doesNotMatch(h.mount.textContent, /does not belong/)
+  assert.deepEqual([...h.mount.querySelectorAll("[data-kb-column]")].map((node) => node.dataset.kbColumn),
+    ["todo", "in_progress", "review", "done"])
+})
+
+test("a global-sentinel session loads its board from its own path, not the sentinel worktree", async () => {
+  const h = harness(undefined, {
+    session: {
+      key: "sidecar\nses_a", id: "ses_a", directory: "C:/work/scratch",
+      location: { directory: "C:/work/scratch" }, project: { id: "global", worktree: "/" },
+    },
+    acceptDestinations: ["C:/work/scratch"],
+  })
+  await flush()
+  assert.ok(h.mount.querySelector('[aria-label="Kanban board"]'))
+  assert.deepEqual(h.reads, ["C:/work/scratch"])
+  assert.doesNotMatch(h.mount.textContent, /does not belong/)
+})
+
+test("a refused destination retries once, then names the entries, the config file and the reload", async () => {
+  const diagnostic = {
+    chat: { projectID: "a", directory: "C:/work/scheduled" },
+    plugin: { projectID: "b", directory: "C:/work/opencode" },
+    chatProjectKey: "a", pluginProjectKey: "b", match: false, failed: ["projectKey"],
+    registration: { status: "missing", found: [] }, entries: [],
+    report: 'Kanban diagnostic\nchat:    project "a" (C:/work/scheduled)\nplugin:  project "b" (C:/work/opencode)\n' +
+      'failed:  project key — chat "a" / plugin "b"\nregistration in C:/work/scheduled/opencode.jsonc: missing opencode-kanban, orchestration-plugin',
+  }
+  const h = harness(undefined, {
+    session: {
+      key: "sidecar\nses_a", id: "ses_a", directory: "C:/work/scheduled",
+      location: { directory: "C:/work/scheduled" }, project: { id: "a", worktree: "C:/work/opencode" },
+    },
+    refuseDestination: true,
+    serverRefusal: true,
+    diagnostic,
+    projectRows: [
+      { id: "402ea59fd9c5e409eb08e030ddbf8d9625621998", canonical: "C:/work/scheduled", time: { created: 1795813122771 } },
+      { id: "d3a0a3a9f59d03c3f148a471dae255b9138fa26d", canonical: "C:/work/scheduled", time: { created: 1795880077288 } },
+    ],
+  })
+  await flush()
+  assert.deepEqual(h.reads, ["C:/work/scheduled", "C:/work/opencode"], "one fallback to the project scope after the session's own directory is refused")
+  assert.match(h.mount.textContent, /Board unavailable/)
+  assert.match(h.mount.textContent, /project "scheduled"/, "the message names this chat's project")
+  assert.match(h.mount.textContent, /does not belong to the RPC destination project/)
+  assert.match(h.mount.textContent, /C:\/work\/scheduled\/opencode\.jsonc/, "the target config file is named")
+  assert.match(h.mount.textContent, /"package": "C:\/plugins\/kanban"/, "the exact package entry is named")
+  assert.match(h.mount.textContent, /"package": "C:\/plugins\/orchestration-plugin"/)
+  assert.match(h.mount.textContent, /reload OpenCode/)
+  assert.doesNotMatch(h.mount.textContent, /Reopen this chat/)
+  await flush()
+  assert.equal(h.reads.length, 2, "no retry loop")
+
+  // One click on Diagnose reports what each side says; the call itself is not the guarded read.
+  const diagnosers = [...h.mount.querySelectorAll("button")].filter((node) => node.textContent.trim() === "Diagnose")
+  assert.equal(diagnosers.length, 1)
+  diagnosers[0].click()
+  await flush()
+  assert.equal(h.alerts.length, 1)
+  assert.equal(h.alerts[0].title, "Kanban diagnostic")
+  assert.match(h.alerts[0].description, /chat:    project "a" \(C:\/work\/scheduled\)/)
+  assert.match(h.alerts[0].description, /plugin:  project "b" \(C:\/work\/opencode\)/)
+  assert.match(h.alerts[0].description, /failed:  project key — chat "a" \/ plugin "b"/)
+  assert.match(h.alerts[0].description, /project rows for C:\/work\/scheduled: 2 \(2 distinct ids\)/)
+  assert.match(h.alerts[0].description, /no unique worktree key/)
+  assert.match(h.alerts[0].description, /402ea59fd9c5e409eb08e030ddbf8d9625621998/)
+})
+
+test("migrates a populated Desktop board on first open and never reads or writes it again", async () => {
+  const seed = harness()
+  await flush()
+  const fixture = await seed.server.board.mutate({ projectID: "a", actor: "me" }, { kind: "create", input: { title: "Legacy card" } }, 0)
+  const h = harness(undefined, { legacyDoc: fixture.doc })
+  await flush()
+  assert.match(h.mount.textContent, /Legacy card/)
+  assert.equal(h.legacyOpens(), 1)
+  h.reopen()
+  await flush()
+  assert.match(h.mount.textContent, /Legacy card/)
+  assert.equal(h.legacyOpens(), 1)
+  const card = h.boardDoc().cards[0]
+  await h.server.board.mutate({ projectID: "a", actor: "agent" }, { kind: "update", id: card.id, patch: { title: "Server card" } }, 1)
+  await flush()
+  assert.match(h.mount.textContent, /Server card/)
+  assert.equal([...h.stores.values()][0].value.doc, fixture.doc)
+  assert.equal(h.boardDoc().cards.length, 1)
+})
+
+test("first Desktop open merges the old cards after an agent write, then never opens the old store again", async () => {
+  const seed = harness()
+  const agent = await seed.server.board.mutate({ projectID: "a", actor: "agent" }, { kind: "create", input: { title: "Agent first" } }, 0)
+  const legacy = JSON.parse(agent.doc)
+  legacy.cards[0].title = "Stale duplicate"
+  legacy.cards.push({ ...legacy.cards[0], id: "legacy-only", title: "Legacy only" })
+  const legacyDoc = JSON.stringify(legacy)
+  const h = harness(undefined, { legacyDoc, serverDoc: agent })
+  await flush()
+  assert.match(h.mount.textContent, /Agent first/)
+  assert.match(h.mount.textContent, /Legacy only/)
+  assert.doesNotMatch(h.mount.textContent, /Stale duplicate/)
+  assert.deepEqual(h.boardDoc().cards.map(({ title }) => title), ["Agent first", "Legacy only"])
+  assert.equal(h.server.entries.get("board.a").legacyImported, true)
+  h.reopen()
+  await flush()
+  assert.equal(h.legacyOpens(), 1)
+  assert.equal(h.legacyImports(), 1)
+  assert.equal(h.server.entries.get("board.a").version, 2)
+  assert.equal([...h.stores.values()][0].value.doc, legacyDoc)
 })
 
 test("Swarm project switching uses a separate board and indexes changes in All boards", async () => {
@@ -354,4 +1024,211 @@ test("settings adds a column and the list and timeline tabs render", async () =>
   byText(h.mount, "button", "Timeline").click()
   await flush()
   assert.ok(byText(h.mount, "div", "No tasks to display."))
+})
+
+test("a 400px panel keeps header actions, tab labels and the toolbar reachable, then restores wide at 790px", async () => {
+  const projects = [
+    { node: "sidecar", nodeName: "This machine", id: "a", name: "proj-a", worktree: "C:/work/proj-a" },
+    { node: "pi", nodeName: "Pi", id: "b", name: "remote-project", worktree: "/work/remote-project" },
+  ]
+  const board = emptyBoard()
+  board.notifications = Array.from({ length: 12 }, (_, index) => ({
+    id: `note-${index}`,
+    recipient: "me",
+    cardId: "missing-card",
+    kind: "assigned",
+    at: `2026-11-26T10:${String(index).padStart(2, "0")}:00.000Z`,
+    readAt: null,
+  }))
+  const h = harness(
+    { version: 1, projects: () => projects, refreshProjects: async () => {}, node: (id) => ({ name: id === "pi" ? "Pi" : "This machine" }) },
+    { serverDoc: { doc: encodeBoard(board), version: 1 } },
+  )
+  await flush()
+  h.resize(400)
+  await flush()
+
+  const header = h.mount.querySelector("[data-kb-header]")
+  const title = h.mount.querySelector("[data-kb-header-title]")
+  const actions = h.mount.querySelector("[data-kb-header-actions]")
+  const strip = h.mount.querySelector("[data-kb-tabstrip]")
+  const toolbar = h.mount.querySelector("[data-kb-tab-toolbar]")
+  const search = h.mount.querySelector(".kb-search")
+  assert.ok(header && title && actions && strip && toolbar && search, "responsive regions render")
+  assert.equal(header.dataset.kbHeaderLayout, "narrow")
+  assert.equal(strip.dataset.kbTabstripLayout, "stacked")
+  assert.equal(toolbar.dataset.tight, "true")
+
+  // Everything stays in the document and none of our wrappers hide it.
+  for (const node of [header, title, actions, strip, toolbar, search]) {
+    assert.notEqual(node.style.getPropertyValue("display"), "none")
+    assert.notEqual(node.style.getPropertyValue("visibility"), "hidden")
+    assert.notEqual(node.style.getPropertyValue("overflow"), "hidden")
+  }
+  assert.match(header.style.getPropertyValue("flex-wrap"), /wrap/)
+  assert.match(actions.style.getPropertyValue("flex-wrap"), /wrap/)
+  assert.match(actions.style.getPropertyValue("flex"), /1 1 100%/)
+  assert.match(search.style.getPropertyValue("flex"), /1 1 100%/)
+  assert.equal(search.style.getPropertyValue("width"), "100%")
+
+  assert.ok(h.mount.querySelector('[data-menu="Project"]'), "Swarm Project menu")
+  assert.ok(byText(h.mount, "button", "Inbox (12)"), "multi-digit Inbox count")
+  assert.ok(h.mount.querySelector('[aria-label="Find card"]'))
+  assert.ok(h.mount.querySelector('[aria-label="Board settings"]'))
+  assert.ok(byText(h.mount, "button", "New card"))
+  assert.ok(h.mount.querySelector('input[aria-label="Search tasks"]'))
+  assert.ok(h.mount.querySelector('[data-menu="Filter"]'))
+  assert.ok(h.mount.querySelector('select[aria-label="Group tasks by"]'))
+  assert.ok(h.mount.querySelector('[aria-label="Compact cards"]'))
+  assert.ok(h.mount.querySelector('[aria-label="Bulk edit"]'))
+  for (const label of ["Board", "List", "Timeline", "All boards"]) {
+    const tab = byText(h.mount, "[role=tab]", label)
+    assert.ok(tab, `${label} tab stays present`)
+    assert.equal(tab.style.getPropertyValue("white-space"), "nowrap", `${label} does not wrap`)
+  }
+
+  h.resize(640)
+  await flush()
+  assert.equal(header.dataset.kbHeaderLayout, "wide")
+  assert.equal(strip.dataset.kbTabstripLayout, "stacked")
+  assert.equal(toolbar.dataset.tight, "false")
+  assert.equal(search.style.getPropertyValue("width"), "150px")
+  assert.ok(byText(h.mount, "button", "Inbox (12)"))
+
+  h.resize(790)
+  await flush()
+  assert.equal(header.dataset.kbHeaderLayout, "wide")
+  assert.equal(strip.dataset.kbTabstripLayout, "wide")
+  assert.equal(toolbar.dataset.tight, "false")
+  assert.equal(search.style.getPropertyValue("width"), "150px")
+  assert.match(actions.style.getPropertyValue("flex"), /0 1 auto/)
+  assert.ok(byText(h.mount, "button", "Inbox (12)"))
+  assert.ok(byText(h.mount, "[role=tab]", "All boards"))
+})
+
+test("a long card title wraps in the shared header at both panel widths", async () => {
+  const h = harness()
+  await flush()
+  const long = "ExceptionallyLongUnbrokenCardTitleWithoutSpacesThatWouldOtherwiseOverlapTheHeaderActions"
+  await h.server.board.mutate({ projectID: "a", actor: "me" }, { kind: "create", input: { title: long } }, 0)
+  await flush()
+  h.mount.querySelector("[data-kb-card]").click()
+  await flush()
+
+  const header = h.mount.querySelector("[data-kb-header]")
+  const title = h.mount.querySelector("[data-kb-header-title]")
+  assert.ok(header && title)
+  assert.match(title.textContent, new RegExp(long))
+  assert.equal(title.style.getPropertyValue("text-overflow"), "")
+  assert.equal(title.querySelector("div").style.getPropertyValue("white-space"), "")
+  assert.equal(title.querySelector("div").style.getPropertyValue("overflow-wrap"), "anywhere")
+
+  h.resize(400)
+  await flush()
+  assert.equal(header.dataset.kbHeaderLayout, "narrow")
+  assert.match(h.mount.querySelector("[data-kb-header-title]").textContent, new RegExp(long))
+
+  h.resize(790)
+  await flush()
+  assert.equal(header.dataset.kbHeaderLayout, "wide")
+  assert.match(h.mount.querySelector("[data-kb-header-title]").textContent, new RegExp(long))
+})
+
+test("the board stacks full-width columns at 320-500px, keeps swimlanes reachable, and returns to a horizontal grid at 790px", async () => {
+  const fixture = emptyBoard()
+  const longColumn = "Todo with an exceptionally long status label that must wrap"
+  fixture.columns[0] = { ...fixture.columns[0], name: longColumn }
+  const h = harness(undefined, { serverDoc: { doc: encodeBoard(fixture), version: 1 } })
+  await flush()
+  const longCard = "A long card title that must wrap instead of pushing the column past the right edge"
+  await h.server.board.mutate({ projectID: "a", actor: "me" }, { kind: "create", input: { title: longCard, columnId: "todo", assignee: "ana" } }, 1)
+  await h.server.board.mutate({ projectID: "a", actor: "me" }, { kind: "create", input: { title: "Review card", columnId: "review", assignee: "ben" } }, 2)
+  await h.server.board.mutate({ projectID: "a", actor: "me" }, { kind: "create", input: { title: "Done card", columnId: "done" } }, 3)
+  await flush()
+
+  const assertStacked = () => {
+    const board = h.mount.querySelector("[data-kb-board-layout]")
+    const list = h.mount.querySelector("[data-kb-board-list]")
+    assert.ok(board && list)
+    assert.equal(board.dataset.kbBoardLayout, "stacked")
+    assert.equal(list.style.getPropertyValue("width"), "100%")
+    assert.equal(list.style.getPropertyValue("min-width"), "0")
+    const grids = [...h.mount.querySelectorAll("[data-kb-board-grid]")]
+    assert.ok(grids.length >= 1)
+    for (const grid of grids) {
+      assert.equal(grid.style.getPropertyValue("grid-template-columns"), "minmax(0, 1fr)")
+    }
+    assert.deepEqual(
+      [...new Set([...h.mount.querySelectorAll("[data-kb-column]")].map((node) => node.dataset.kbColumn))],
+      ["todo", "in_progress", "review", "done"],
+    )
+  }
+
+  h.resize(320)
+  await flush()
+  assertStacked()
+  const todo = h.mount.querySelector('[data-kb-column="todo"]')
+  const todoName = byText(todo, "span", longColumn)
+  assert.ok(todoName, "long column label stays visible")
+  assert.equal(todoName.style.getPropertyValue("white-space"), "")
+  assert.equal(todoName.style.getPropertyValue("overflow"), "")
+  assert.equal(todoName.style.getPropertyValue("overflow-wrap"), "anywhere")
+  const card = [...h.mount.querySelectorAll("[data-kb-card]")].find((node) => node.textContent.includes(longCard))
+  assert.ok(card, "long card is rendered")
+  const cardTitle = [...card.querySelectorAll("div")].find((node) => node.textContent.trim() === longCard)
+  assert.ok(cardTitle)
+  assert.equal(cardTitle.style.getPropertyValue("overflow-wrap"), "anywhere")
+  assert.ok(h.mount.querySelector(`[aria-label="Add card to ${longColumn}"]`), "column action stays reachable")
+  assert.ok(h.mount.querySelector(`[data-menu="Actions for ${longCard}"]`), "card action stays reachable")
+  assert.ok(h.mount.querySelector('[data-kb-column="review"]'))
+  assert.ok(h.mount.querySelector('[data-kb-column="done"]'))
+
+  // Keyboard status moves keep working when the columns are visually stacked.
+  const focusCard = [...h.mount.querySelectorAll("[data-kb-card]")].find((node) => node.textContent.includes(longCard))
+  focusCard.focus()
+  focusCard.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowRight", altKey: true, bubbles: true }))
+  await flush()
+  assert.equal(h.boardDoc().cards.find((item) => item.title === longCard).columnId, "in_progress")
+
+  const swimlane = h.mount.querySelector('select[aria-label="Group tasks by"]')
+  swimlane.value = "assignee"
+  swimlane.dispatchEvent(new window.Event("change"))
+  await flush()
+  assert.ok([...h.mount.querySelectorAll("[data-kb-board-lane]")].length >= 3, "assignee swimlanes render")
+  for (const lane of h.mount.querySelectorAll("[data-kb-board-lane]")) {
+    assert.match(lane.textContent, /In Progress/)
+    assert.match(lane.textContent, /Review/)
+    assert.match(lane.textContent, /Done/)
+  }
+  for (const grid of h.mount.querySelectorAll("[data-kb-board-grid]")) {
+    assert.equal(grid.style.getPropertyValue("grid-template-columns"), "minmax(0, 1fr)")
+  }
+
+  h.resize(500)
+  await flush()
+  assertStacked()
+
+  h.resize(790)
+  await flush()
+  const board = h.mount.querySelector("[data-kb-board-layout]")
+  const list = h.mount.querySelector("[data-kb-board-list]")
+  assert.equal(board.dataset.kbBoardLayout, "wide")
+  assert.equal(list.style.getPropertyValue("width"), "100%")
+  assert.equal(list.style.getPropertyValue("min-width"), "1008px")
+  for (const grid of h.mount.querySelectorAll("[data-kb-board-grid]")) {
+    assert.equal(grid.style.getPropertyValue("grid-template-columns"), "repeat(4, minmax(240px, 1fr))")
+  }
+  for (const column of h.mount.querySelectorAll("[data-kb-column]")) {
+    assert.equal(column.style.getPropertyValue("min-width"), "0")
+  }
+
+  // A very wide pane uses all four tracks without letting the long card inflate the list.
+  h.resize(1200)
+  await flush()
+  assert.equal(board.dataset.kbBoardLayout, "wide")
+  assert.equal(list.style.getPropertyValue("width"), "100%")
+  assert.equal(list.style.getPropertyValue("min-width"), "1008px")
+  for (const grid of h.mount.querySelectorAll("[data-kb-board-grid]")) {
+    assert.equal(grid.style.getPropertyValue("grid-template-columns"), "repeat(4, minmax(240px, 1fr))")
+  }
 })

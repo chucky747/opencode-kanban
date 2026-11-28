@@ -1,11 +1,12 @@
 // Window half: registers the board panel and its entry points, mirroring plugins/scheduled.
-import { Show, createMemo, createSignal, getOwner, onCleanup } from "solid-js"
+import { Show, createMemo, createSignal, onCleanup } from "solid-js"
 import { createSync, windowChannel } from "./sync"
-import { Command, MenuItem, Panel, Plugin, Slot, Store } from "@opencode/plugin/gui"
-import { decodeBoard } from "./model"
-import { decodePrefs, PrefsSchema, projectLocation, type Prefs } from "./store"
-import { applySummary, openBoard, setRootOwner, setSync } from "./ui/controller"
-import { BoardPanel, controllers, type Request } from "./ui/panel"
+import { Command, MenuItem, Panel, Plugin, SettingsPage, Slot, Store } from "@opencode/plugin/gui"
+import { main } from "./gui/main"
+import { decodePrefs, PrefsSchema, projectLocation, sessionDirectory, type Prefs } from "./store"
+import { applySummary, createController, setSync } from "./ui/controller"
+import { BoardPanel, type Request } from "./ui/panel"
+import { GITHUB_SYNC_PAGE, GitHubSettings, type SettingsTarget } from "./ui/github-settings"
 
 export const OPEN_KEYBIND = "mod+shift+k"
 export const FIND_KEYBIND = "mod+shift+j"
@@ -18,7 +19,6 @@ const definition = Plugin.define({
 })
 
 const setup: Plugin.Setup<typeof definition> = (ctx) => {
-  setRootOwner(getOwner())
   const sync = createSync(windowChannel())
   setSync(sync)
   sync.subscribe("board-index", (json) => {
@@ -30,6 +30,21 @@ const setup: Plugin.Setup<typeof definition> = (ctx) => {
   })
   const user = typeof (ctx.options as any)?.user === "string" && (ctx.options as any).user.trim() ? (ctx.options as any).user.trim() : "me"
   const panelKey = `${ctx.id}:main`
+  let shortcut: SettingsTarget | undefined
+  ctx.add(SettingsPage, {
+    id: GITHUB_SYNC_PAGE,
+    title: "Kanban: GitHub Sync",
+    icon: "github",
+    entries: [
+      { id: GITHUB_SYNC_PAGE, title: "GitHub Sync", keywords: "kanban board github private repository seed join disconnect" },
+      { id: "kanban-sync-interval", title: "Check interval", keywords: "kanban github automatic sync pause resume" },
+    ],
+    render: () => {
+      const selected = shortcut
+      shortcut = undefined
+      return <GitHubSettings ctx={ctx} shortcut={() => selected} user={user} />
+    },
+  })
   const prefs = createMemo<Prefs>(() => decodePrefs((ctx.stores.prefs.value as { json?: string } | undefined)?.json))
   const setPrefs = (update: (prefs: Prefs) => Prefs) => {
     const json = JSON.stringify(update(prefs()))
@@ -80,6 +95,7 @@ const setup: Plugin.Setup<typeof definition> = (ctx) => {
         setPrefs={setPrefs}
         request={request}
         consume={consume}
+        openGitHubSettings={(target) => { shortcut = target; ctx.layout.settings(GITHUB_SYNC_PAGE) }}
       />
     ),
   } as any)
@@ -144,44 +160,19 @@ const setup: Plugin.Setup<typeof definition> = (ctx) => {
     group: "Board",
     section: "session",
     slash: { name: "card-open", arguments: true },
-    run: async (input?: string) => {
-      let value = (input ?? "").trim()
-      if (!value) {
-        const session = ctx.sessions.current()
-        const location = session ? projectLocation(session as any) : undefined
-        const handle = location ? openBoard(ctx, location) : undefined
-        const board = handle?.ready() ? handle.read().board : decodeBoard("").board
-        if (!board.cards.length) {
-          open()
-          return
-        }
-        const picked = await ctx.dialogs.select({
-          title: "Open card",
-          placeholder: "Card title",
-          options: board.cards.map((card) => ({
-            value: card.id,
-            title: card.title,
-            description: board.columns.find((col) => col.id === card.columnId)?.name,
-          })),
-        })
-        if (!picked) return
-        value = String(picked)
-      }
-      open(() => ask("open", value))
-    },
+    run: (input?: string) => open(() => ask("open", input?.trim())),
   }))
 
   ctx.add(Slot, {
     at: "session.header",
     order: 21,
     render: (input: any) => {
+      const location = createMemo(() => input.session ? projectLocation(input.session) : undefined)
+      const header = createController(ctx, location, () => input.session?.id, user, false,
+        () => input.session ? sessionDirectory(input.session) : undefined)
       const count = createMemo(() => {
-        const session = input.session
-        const location = session ? projectLocation(session) : undefined
-        if (!location) return 0
-        const handle = openBoard(ctx, location)
-        if (!handle.ready()) return 0
-        const board = handle.read().board
+        if (!header.ready() || header.error()) return 0
+        const board = header.board()
         return board.cards.filter((card) => !board.columns.find((col) => col.id === card.columnId)?.done).length
       })
       return (
@@ -207,8 +198,6 @@ const setup: Plugin.Setup<typeof definition> = (ctx) => {
       />
     ),
   } as any)
-
-  void controllers
 }
 
-export default Plugin.define({ ...definition, setup })
+export default Plugin.define({ ...definition, setup, main })

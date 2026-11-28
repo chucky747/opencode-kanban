@@ -1,0 +1,610 @@
+import { spawn } from "node:child_process"
+import { createHash } from "node:crypto"
+import { INVERSE_LINK } from "../board"
+import { BOARD_VERSION, FIELD_TYPES, ISSUE_TYPES, PRIORITIES } from "../model"
+import { applyOps, type Conflict, type PendingOp } from "./changes"
+import { syncIdentifier, validateConfig, type BoundSyncConfig, type SyncConfig } from "./config"
+import { cleanValue, equal, order, projectBoard, stableStringify, type SharedBoard } from "./projection"
+import { addAccepted, isAccepted, MAX_ACCEPTED_IDS, operationId, type Accepted } from "./receipts"
+
+export const MAX_REMOTE_BYTES = 2 * 1024 * 1024
+export const MAX_REMOTE_CONFLICTS = 100
+export const DEFAULT_REMOTE_PATH = "board.json"
+const EPOCH = "1970-01-01T00:00:00.000Z"
+
+export type RemoteDocument = {
+  schema: 2
+  boardId: string
+  board: SharedBoard
+  accepted: Accepted
+  conflicts: Conflict[]
+  updatedAt: string
+}
+
+type DocumentError = "oversize" | "corrupt" | "schema" | "board_id" | "unsafe"
+type ObjectValue = Record<string, unknown>
+const object = (v: unknown): v is ObjectValue => v !== null && typeof v === "object" && !Array.isArray(v)
+const exact = (v: ObjectValue, keys: string) => {
+  const expected = keys.split(" ")
+  return Object.keys(v).length === expected.length && expected.every((key) => Object.hasOwn(v, key))
+}
+const str = (v: unknown): v is string => typeof v === "string"
+const nonempty = (v: unknown): v is string => str(v) && v.length > 0
+const nullable = (v: unknown) => v === null || nonempty(v)
+const validUnicode = (v: string) => !/[\uD800-\uDFFF]/u.test(v)
+const identifier = (v: unknown): v is string => str(v) && /^[a-z0-9][a-z0-9_-]{7,127}$/i.test(v)
+const stamp = (v: unknown): v is string =>
+  str(v) && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(v) &&
+  Number.isFinite(Date.parse(v)) && new Date(v).toISOString() === v
+const count = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0
+const minutes = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0
+const oneOf = (values: readonly string[], v: unknown) => str(v) && values.includes(v)
+const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every(str)
+const entities = (v: unknown): v is (ObjectValue & { id: string })[] =>
+  Array.isArray(v) && v.every((item) => object(item) && nonempty(item.id)) &&
+  new Set(v.map((item) => item.id)).size === v.length
+const byId = <T extends { id: string }>(entries: T[]) => new Map(entries.map((e) => [e.id, e]))
+
+/** Limit nesting before passing untrusted JSON to recursive projection helpers. */
+function safeTree(v: unknown, depth = 0): boolean {
+  if (depth > 48) return false
+  if (Array.isArray(v)) return v.every((item) => safeTree(item, depth + 1))
+  if (object(v)) return Object.entries(v).every(([key, val]) =>
+    validUnicode(key) && !["__proto__", "constructor", "prototype"].includes(key) && safeTree(val, depth + 1))
+  if (str(v)) return validUnicode(v)
+  return typeof v !== "number" || Number.isFinite(v)
+}
+
+function validBoard(b: unknown): b is SharedBoard {
+  if (!object(b) || !exact(b, "version columns customFieldDefs cards comments links activity") ||
+      b.version !== BOARD_VERSION || !entities(b.columns) || !b.columns.length || !entities(b.customFieldDefs) ||
+      !entities(b.cards) || !entities(b.comments) || !entities(b.links) || !entities(b.activity)) return false
+  const cols = byId(b.columns), cards = byId(b.cards), defs = byId(b.customFieldDefs), comments = byId(b.comments)
+  if (b.columns.some((c) => !nonempty(c.name) || typeof c.done !== "boolean" ||
+      c.wipLimit !== null && (!count(c.wipLimit) || c.wipLimit < 1)) ||
+      b.customFieldDefs.some((d) => !nonempty(d.name) || !oneOf(FIELD_TYPES, d.type) ||
+        Object.hasOwn(d, "options") && !strings(d.options) || Object.hasOwn(d, "formula") && !nonempty(d.formula))) return false
+  for (const c of cards.values()) {
+    if (!str(c.columnId) || !cols.has(c.columnId) || !str(c.rank) || !/^(?:[a-z0-9]*[1-9a-z])?$/.test(c.rank) ||
+        !nonempty(c.title) || !str(c.description) || !str(c.assignee) || !oneOf(PRIORITIES, c.priority) ||
+        !oneOf(ISSUE_TYPES, c.issueType) || !nullable(c.parentId) || !nullable(c.startDate) || !nullable(c.dueDate) ||
+        !nullable(c.completedAt) || !str(c.createdAt) || !str(c.updatedAt) || !minutes(c.spentMinutes) ||
+        c.estimateMinutes !== null && !minutes(c.estimateMinutes) || c.remainingMinutes !== null && !minutes(c.remainingMinutes) ||
+        !object(c.customFields) || Object.keys(c.customFields).some((id) => !defs.has(id))) return false
+  }
+  const visited = new Set<string>()
+  for (const id of cards.keys()) {
+    const chain = new Set<string>()
+    let next: string | null = id
+    while (next !== null && !visited.has(next)) {
+      const card = cards.get(next)
+      if (!card || chain.has(next)) return false
+      chain.add(next)
+      next = card.parentId as string | null
+    }
+    for (const seen of chain) visited.add(seen)
+  }
+  for (const c of comments.values()) {
+    if (!str(c.cardId) || !cards.has(c.cardId) || !nullable(c.parentId) || !str(c.author) ||
+        !str(c.body) || !str(c.createdAt) || !nullable(c.editedAt) || !object(c.reactions) ||
+        Object.values(c.reactions).some((v) => !strings(v) || new Set(v).size !== v.length)) return false
+    if (str(c.parentId)) {
+      const parent = comments.get(c.parentId)
+      if (parent?.parentId !== null || parent.cardId !== c.cardId) return false
+    }
+  }
+  const pairs = new Map<string, ObjectValue[]>(), directed = new Set<string>()
+  for (const l of b.links) {
+    if (!nonempty(l.pair) || !str(l.cardId) || !str(l.linkedId) || !cards.has(l.cardId) || !cards.has(l.linkedId) ||
+        l.cardId === l.linkedId || !str(l.type) || !Object.hasOwn(INVERSE_LINK, l.type)) return false
+    const key = JSON.stringify([l.cardId, l.linkedId, l.type])
+    const pair = pairs.get(l.pair) ?? []
+    if (pair.length === 2 || directed.has(key)) return false
+    directed.add(key)
+    pair.push(l)
+    pairs.set(l.pair, pair)
+  }
+  for (const [a, z] of pairs.values()) {
+    if (!a || !z || a.cardId !== z.linkedId || a.linkedId !== z.cardId ||
+        INVERSE_LINK[a.type as keyof typeof INVERSE_LINK] !== z.type) return false
+  }
+  if (b.activity.some((a) => !nonempty(a.cardId) || !str(a.actor) || !str(a.at) || !object(a.payload))) return false
+
+  // Only the projector's allowlist may cross the wire. It also screens paths,
+  // sessions, and secret formats. Compare rather than silently sanitizing.
+  const candidate = orderedBoard(b as unknown as SharedBoard)
+  const projected = projectBoard(candidate)
+  return !projected.quarantined.length && !projected.rewrittenTexts && equal(projected.board, candidate)
+}
+
+const orderedBoard = (b: SharedBoard): SharedBoard => {
+  const sort = <T extends { id: string }>(list: T[]) => [...list].sort((a, z) => order(a.id, z.id))
+  return { ...b, cards: sort(b.cards), customFieldDefs: sort(b.customFieldDefs),
+    comments: sort(b.comments).map((c) => ({ ...c, reactions: Object.fromEntries(
+      Object.entries(c.reactions).map(([key, people]) => [key, [...people].sort(order)]),
+    ) })), links: sort(b.links), activity: sort(b.activity) }
+}
+
+function validConflicts(v: unknown): v is Conflict[] {
+  return entities(v) && v.length <= MAX_REMOTE_CONFLICTS && v.every((c) =>
+    exact(c, "id opId entity field kept attempted reason actor createdAt") && nonempty(c.opId) &&
+    object(c.entity) && exact(c.entity, "kind id") && nonempty(c.entity.id) &&
+    oneOf(["card", "column", "comment", "field", "link", "activity"], c.entity.kind) &&
+    nonempty(c.field) && nonempty(c.reason) && str(c.actor) && str(c.createdAt))
+}
+
+function validAccepted(v: unknown): v is Accepted {
+  return object(v) && Object.entries(v).every(([replicaId, receipt]) =>
+    identifier(replicaId) && object(receipt) && exact(receipt, "ids") &&
+    strings(receipt.ids) && receipt.ids.length <= MAX_ACCEPTED_IDS &&
+    new Set(receipt.ids).size === receipt.ids.length &&
+    receipt.ids.every((id) => operationId(id)?.replicaId === replicaId))
+}
+
+export function validateRemote(bytes: string | Uint8Array, expected: { boardId: string }):
+  { value: RemoteDocument } | { error: DocumentError } {
+  if ((str(bytes) ? Buffer.byteLength(bytes) : bytes.byteLength) > MAX_REMOTE_BYTES) return { error: "oversize" }
+  let doc: unknown
+  try {
+    doc = JSON.parse(str(bytes) ? bytes : new TextDecoder("utf-8", { fatal: true }).decode(bytes))
+  } catch { return { error: "corrupt" } }
+  if (!object(doc)) return { error: "corrupt" }
+  if (doc.schema !== 2) return { error: "schema" }
+  if (doc.boardId !== expected.boardId) return { error: "board_id" }
+  try {
+    // SharedBoard has no notifications field; accept an explicitly empty
+    // legacy list, never any notification data.
+    if (object(doc.board) && Array.isArray(doc.board.notifications) && !doc.board.notifications.length) delete doc.board.notifications
+    if (object(doc.accepted) && Object.values(doc.accepted).some((r) => object(r) && Object.hasOwn(r, "floor"))) {
+      return { error: "schema" }
+    }
+    if (!exact(doc, "schema boardId board accepted conflicts updatedAt") || !identifier(doc.boardId) || !stamp(doc.updatedAt) ||
+        !safeTree(doc) || !validAccepted(doc.accepted) ||
+        !validConflicts(doc.conflicts) || !equal(doc, cleanValue(doc)) || !validBoard(doc.board)) return { error: "unsafe" }
+    return { value: { schema: 2, boardId: doc.boardId, board: orderedBoard(doc.board),
+      accepted: doc.accepted, conflicts: doc.conflicts, updatedAt: doc.updatedAt } }
+  } catch { return { error: "unsafe" } }
+}
+
+/** Column order and conflict append order are meaningful; other entity order is canonical. */
+export function encodeRemote(boardId: string, board: SharedBoard, accepted: Accepted,
+  conflicts: readonly Conflict[], updatedAt?: string): string {
+  try {
+    if (!safeTree(board) || !safeTree(accepted) || !safeTree(conflicts)) throw new GitHubError("unsafe")
+    let latest = EPOCH
+    if (updatedAt === undefined) {
+      const take = (at: unknown) => { if (stamp(at) && at > latest) latest = at }
+      for (const card of board.cards) { take(card.createdAt); take(card.updatedAt); take(card.completedAt) }
+      for (const comment of board.comments) { take(comment.createdAt); take(comment.editedAt) }
+      for (const a of board.activity) take(a.at)
+      for (const c of conflicts) take(c.createdAt)
+    }
+    const text = stableStringify({ schema: 2, boardId, board: orderedBoard(board), accepted,
+      conflicts: conflicts.slice(-MAX_REMOTE_CONFLICTS), updatedAt: updatedAt ?? latest })
+    if ("error" in validateRemote(text, { boardId })) throw new GitHubError("unsafe")
+    return text
+  } catch { throw new GitHubError("unsafe") }
+}
+
+const messages = {
+  auth: "GitHub sign-in or repository access is unavailable.",
+  missing: "The GitHub repository, branch, or board file is missing or inaccessible.",
+  private: "The GitHub repository must be private.",
+  rate_limit: "GitHub has limited requests. Wait before trying again.",
+  timeout: "The GitHub request timed out. Read back before retrying a write.",
+  unsafe: "The GitHub binding, history, response, or board is unsafe.",
+  schema: "Unsupported shared-board format. Update the Kanban plugin on every computer. Nothing was published.",
+  receipt_window_full: "The shared board’s receipt window is full. Nothing was published; queued edits are still saved locally.",
+  conflict: "The GitHub branch moved. Read the latest board before retrying.",
+  unknown: "The GitHub request failed.",
+} as const
+export class GitHubError extends Error {
+  constructor(readonly code: keyof typeof messages, readonly retryAfterMs?: number) { super(messages[code]) }
+}
+
+export type CommandRunner = (argv: string[], input?: string) => Promise<{ code: number; stdout: string; stderr: string }>
+const STDOUT_CAP = MAX_REMOTE_BYTES + 64 * 1024
+const STDERR_CAP = 6 * 1024 * 1024
+const TIMEOUT_MS = 15_000
+
+const runGh: CommandRunner = (argv, input) => new Promise((resolve, reject) => {
+  // Ignore ambient token/host overrides; the reserved token is supplied only to this child.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
+    !/^(?:GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN|OPENCODE_KANBAN_GITHUB_TOKEN|GH_PROMPT_DISABLED|GH_HOST|GH_DEBUG|DEBUG)$/i.test(k)))
+  const token = process.env.OPENCODE_KANBAN_GITHUB_TOKEN
+  const child = spawn("gh", argv, {
+    shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+    env: { ...env, GH_HOST: "github.com", GH_PROMPT_DISABLED: "1", GH_DEBUG: "api", ...(token && { GH_TOKEN: token }) },
+  })
+  let finished = false
+  const finish = (error?: GitHubError) => {
+    if (finished) return
+    finished = true
+    clearTimeout(timer)
+    if (error) {
+      child.kill("SIGKILL")
+      reject(error)
+    }
+  }
+  const timer = setTimeout(() => finish(new GitHubError("timeout")), TIMEOUT_MS)
+  const stdout: Buffer[] = [], stderr: Buffer[] = []
+  function capture(target: Buffer[], cap: number) {
+    let size = 0
+    return (chunk: Buffer) => {
+      if (finished) return
+      size += chunk.length
+      if (size > cap) finish(new GitHubError("unsafe"))
+      else target.push(chunk)
+    }
+  }
+  child.stdout.on("data", capture(stdout, STDOUT_CAP))
+  child.stderr.on("data", capture(stderr, STDERR_CAP))
+  child.stdin.on("error", () => { /* closed stdin is reported by the child exit */ })
+  child.on("error", (e: NodeJS.ErrnoException) => finish(new GitHubError(e.code === "ENOENT" ? "auth" : "unknown")))
+  child.on("close", (code) => {
+    if (finished) return
+    try {
+      // Verify UTF-8 without stripping the BOM; raw bytes must hash unchanged.
+      const output = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(stdout))
+      finish()
+      resolve({ code: code ?? 1, stdout: output, stderr: Buffer.concat(stderr).toString("utf8") })
+    } catch { finish(new GitHubError("unsafe")) }
+  })
+  child.stdin.end(input)
+})
+
+type RepoRef = SyncConfig["repo"]
+type CommitRequest = { branch: string; expectedHead: string; path: string; text: string; message: string }
+export type RemoteValue = { value: RemoteDocument; commit: string }
+/** A conditional REST answer. `notModified` means GitHub replied 304: no body, no decode. */
+export type ConditionalPoll<T> =
+  | { notModified: true; pollAfterMs?: number }
+  | { notModified: false; value: T; etag?: string; pollAfterMs?: number }
+export interface GitHubTransport {
+  locate?(name: string): Promise<{ repo: RepoRef; defaultBranch: string }>
+  repo(ref: RepoRef): Promise<{ id: string; private: boolean; defaultBranch: string }>
+  head(ref: RepoRef, branch: string): Promise<string | null>
+  read(ref: RepoRef, branch: string, path: string, atCommit?: string): Promise<{ text: string; commit: string; blob: string }>
+  proveAbsent?(ref: RepoRef, path: string, commit: string): Promise<void>
+  commit(ref: RepoRef, request: CommitRequest): Promise<{ head: string }>
+  check(ref: RepoRef): Promise<{ connected: boolean; private: boolean; account: string; writeAccess: "verified" | "unverified" }>
+  /** Worker must prove that a newly observed head extends its saved last good head. */
+  assertDescendant(ref: RepoRef, previous: string, current: string): Promise<void>
+  /** Cheap branch-head check with If-None-Match. The worker falls back to `head` when absent. */
+  probeHead?(ref: RepoRef, branch: string, etag?: string): Promise<ConditionalPoll<{ head: string | null }>>
+  /** Cheap document check with If-None-Match. A 304 is never decoded by the caller. */
+  probeDocument?(ref: RepoRef, branch: string, path: string, atCommit: string, etag?: string):
+    Promise<ConditionalPoll<{ text: string; commit: string; blob: string }>>
+}
+
+const repoName = /^[a-z0-9]+(?:-[a-z0-9]+)*\/(?!\.{1,2}$)[a-z0-9_.-]+$/i
+const oid = (v: unknown): v is string => str(v) && /^[a-f0-9]{40}$/.test(v)
+const segments = (value: string) => value.split("/").map(encodeURIComponent).join("/")
+const safeRefPart = (v: unknown): v is string => nonempty(v) && v.length <= 512 && validUnicode(v) && !/[\x00-\x1f\x7f]/.test(v)
+const safeBranch = (v: unknown): v is string => safeRefPart(v) && v !== "@" &&
+  !/[\s~^:?*\[\\]|\.\.|@\{|\.$/.test(v) &&
+  v.split("/").every((p) => p && !p.startsWith(".") && !p.endsWith(".lock"))
+const safePath = (v: unknown): v is string => safeRefPart(v) && !/[\\:%]/.test(v) &&
+  v.split("/").every((p) => p && !/^\.{1,2}$|^\.git(?:hub)?$/i.test(p))
+const fail = (code: GitHubError["code"]): never => { throw new GitHubError(code) }
+function parseObject(text: string): ObjectValue {
+  try {
+    const value: unknown = JSON.parse(text)
+    if (object(value)) return value
+  } catch { /* never forward parse diagnostics */ }
+  return fail("unsafe")
+}
+
+type HTTP = { status?: number; headers: string; body: string }
+function splitHTTP(stdout: string): HTTP {
+  const status = /^HTTP\/[\d.]+\s+(\d{3})[^\r\n]*\r?\n/i.exec(stdout)
+  if (!status) return { headers: "", body: stdout }
+  const boundary = /\r?\n\r?\n/.exec(stdout)
+  if (!boundary) return fail("unsafe")
+  return { status: Number(status[1]), headers: stdout.slice(status[0].length, boundary.index),
+    body: stdout.slice(boundary.index + boundary[0].length) }
+}
+const header = (text: string, key: string) =>
+  new RegExp(`^(?:[<*] )?${key}:[ \\t]*([^\\r\\n]+)`, "im").exec(text)?.[1]?.trim()
+// An If-None-Match value is only an ETag. Refuse anything that could split a header.
+const safeEtag = (v: unknown): v is string => str(v) && /^[\x21-\x7e]{1,256}$/.test(v) && !v.includes("\n")
+/** GitHub's x-poll-interval is a floor, never the whole cadence. */
+function pollInterval(headers: string) {
+  const seconds = Number(header(headers, "x-poll-interval"))
+  return Number.isFinite(seconds) && seconds > 0 ? Math.max(15_000, Math.min(3_600_000, Math.round(seconds * 1000))) : undefined
+}
+function retryDelay(headers: string, now: number) {
+  const retry = header(headers, "retry-after")
+  const reset = header(headers, "x-ratelimit-reset")
+  const since = (date: number) => Number.isFinite(date) ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, date - now)) : undefined
+  const retryMs = retry === undefined ? undefined : /^\d+$/.test(retry)
+    ? since(now + Number(retry) * 1000) : since(Date.parse(retry))
+  const resetMs = reset && /^\d+$/.test(reset) && header(headers, "x-ratelimit-remaining") === "0"
+    ? since(Number(reset) * 1000) : undefined
+  return retryMs === undefined && resetMs === undefined ? 60_000 : Math.max(retryMs ?? 0, resetMs ?? 0)
+}
+
+const CREATE = `mutation($input: CreateCommitOnBranchInput!) {
+  createCommitOnBranch(input: $input) { commit { oid } }
+}`
+const FIND_BRANCH = `query($repo: ID!, $ref: String!) {
+  node(id: $repo) { ... on Repository {
+    id nameWithOwner isPrivate
+    ref(qualifiedName: $ref) { id name prefix target { oid } }
+  } }
+}`
+const graphqlErrors = (response: ObjectValue): ObjectValue[] => {
+  if (!Object.hasOwn(response, "errors")) return []
+  if (!Array.isArray(response.errors) || !response.errors.every(object)) return fail("unsafe")
+  return response.errors
+}
+export function createGitHubTransport(run: CommandRunner = runGh, now: () => number = Date.now): GitHubTransport {
+  async function apiResponse(endpoint: string, args: string[] = [], input?: string, etag?: string) {
+    if (etag !== undefined && !safeEtag(etag)) return fail("unsafe")
+    let result
+    try {
+      result = await run(["api", "--hostname", "github.com", "--include",
+        ...(etag === undefined ? [] : ["-H", `If-None-Match: ${etag}`]), ...args, endpoint], input)
+    } catch (error) {
+      if (error instanceof GitHubError) throw new GitHubError(error.code, error.retryAfterMs)
+      return fail("unknown")
+    }
+    if (result.code === 124) return fail("timeout")
+    if (Buffer.byteLength(result.stdout) > STDOUT_CAP || Buffer.byteLength(result.stderr) > STDERR_CAP) return fail("unsafe")
+    const { status, headers, body } = splitHTTP(result.stdout)
+    const diagnostic = result.stderr
+    // gh can follow redirects before writing --include headers. Its API trace
+    // observes intermediate responses. Reject any redirect, including same-host.
+    if (status && status >= 300 && status < 400 && status !== 304 || header(headers, "location") ||
+        header(diagnostic, "location") ||
+        /^(?:[<*] )?HTTP\/[\d.]+\s+3\d\d\b|\bHTTP 3\d\d\b/im.test(diagnostic) ||
+        [...diagnostic.matchAll(/^\* Request to (\S+)/gm)].some((m) => !/^https:\/\/api\.github\.com\//.test(m[1]!))) return fail("unsafe")
+    const http = status ?? Number(/\bHTTP (\d{3})\b/i.exec(diagnostic)?.[1])
+    const responseHeaders = `${headers}\n${diagnostic}`
+    // A conditional request is the only caller that sends If-None-Match, so a
+    // 304 here is expected; `api` refuses it because its callers always need a body.
+    if (http === 304) return { http, headers: responseHeaders, body: "" }
+    const rateLimited = () => new GitHubError("rate_limit", retryDelay(responseHeaders, now()))
+    if (http === 429 || (http === 403 || result.code !== 0) &&
+        (header(responseHeaders, "retry-after") || header(responseHeaders, "x-ratelimit-remaining") === "0" ||
+          /\b(?:rate.limit(?:ed| exceeded)?|abuse detection)\b/i.test(diagnostic))) throw rateLimited()
+    if (http === 401 || http === 403 || /\b(?:gh auth login|bad credentials)\b/i.test(diagnostic)) return fail("auth")
+    if (http === 404 || http === 410) return fail("missing")
+    if (http === 409) return fail("conflict")
+    // gh exits nonzero for GraphQL errors even when the HTTP request succeeded.
+    if (endpoint === "graphql" && (!status || status === 200)) {
+      if (result.code !== 0 && !body.trim() &&
+          /^gh: expected (?:the )?branch to point to .*but (?:it )?now points to/im.test(diagnostic)) return fail("conflict")
+      if (result.code !== 0 && !body.trim()) return fail("unknown")
+      const response = parseObject(body)
+      const errors = graphqlErrors(response)
+      if (errors.some((e) => e.type === "RATE_LIMITED")) throw rateLimited()
+      if (errors.some((e) => e.type === "FORBIDDEN" || e.type === "UNAUTHORIZED")) return fail("auth")
+      if (errors.some((e) => e.type === "NOT_FOUND")) return fail("missing")
+      if (errors.length && errors.every((e) => e.type === "STALE_DATA" ||
+          str(e.message) && /expected (?:the )?branch to point to .*but (?:it )?now points to/i.test(e.message))) return fail("conflict")
+      if (errors.length) return fail("unknown")
+    }
+    if (result.code !== 0 || status && status !== 200) return fail("unknown")
+    return { http: http ?? 200, headers: responseHeaders, body }
+  }
+  async function api(endpoint: string, args: string[] = [], input?: string) {
+    const response = await apiResponse(endpoint, args, input)
+    if (response.http === 304) return fail("unsafe")
+    return response.body
+  }
+  async function metadataFor(name: string) {
+    if (!safeRefPart(name) || !repoName.test(name)) return fail("unsafe")
+    const endpoint = `repos/${name}`
+    const metadata = parseObject(await api(endpoint))
+    if (!safeRefPart(metadata.full_name) || !repoName.test(metadata.full_name) ||
+        metadata.full_name.toLowerCase() !== name.toLowerCase() || !safeBranch(metadata.default_branch) ||
+        !count(metadata.id) || metadata.id < 1) return fail("unsafe")
+    if (metadata.private !== true || metadata.visibility !== undefined && metadata.visibility !== "private") return fail("private")
+    return { endpoint, id: String(metadata.id), nameWithOwner: metadata.full_name, private: true, defaultBranch: metadata.default_branch,
+      permissions: object(metadata.permissions) ? metadata.permissions : undefined, nodeId: metadata.node_id }
+  }
+  async function verified(ref: RepoRef) {
+    if (!safeRefPart(ref.id) || !/^[1-9]\d*$/.test(ref.id)) return fail("unsafe")
+    const metadata = await metadataFor(ref.nameWithOwner)
+    if (metadata.id !== ref.id || metadata.nameWithOwner !== ref.nameWithOwner) return fail("unsafe")
+    return metadata
+  }
+  async function branchHead(endpoint: string, branch: string) {
+    if (!safeBranch(branch)) return fail("unsafe")
+    const response = parseObject(await api(`${endpoint}/git/ref/heads/${segments(branch)}`))
+    if (response.ref !== `refs/heads/${branch}` || !object(response.object) ||
+        response.object.type !== "commit" || !oid(response.object.sha)) return fail("unsafe")
+    return response.object.sha
+  }
+  return {
+    async locate(name) {
+      const { id, nameWithOwner, defaultBranch } = await metadataFor(name)
+      return { repo: { id, nameWithOwner }, defaultBranch }
+    },
+    async repo(ref) {
+      const { id, private: visibility, defaultBranch } = await verified(ref)
+      return { id, private: visibility, defaultBranch }
+    },
+    async head(ref, branch) {
+      const { endpoint } = await verified(ref)
+      try { return await branchHead(endpoint, branch) } catch (error) {
+        if (!(error instanceof GitHubError) || error.code !== "missing") throw error
+        await verified(ref) // Distinguish a missing branch from a newly inaccessible repository.
+        return null
+      }
+    },
+    async probeHead(ref, branch, etag) {
+      if (!safeBranch(branch) || etag !== undefined && !safeEtag(etag)) return fail("unsafe")
+      const { endpoint } = await verified(ref)
+      const path = `${endpoint}/git/ref/heads/${segments(branch)}`
+      let response: Awaited<ReturnType<typeof apiResponse>>
+      try { response = await apiResponse(path, [], undefined, etag) } catch (error) {
+        if (!(error instanceof GitHubError) || error.code !== "missing") throw error
+        await verified(ref) // A missing branch is not an inaccessible repository.
+        return { notModified: false, value: { head: null } }
+      }
+      if (response.http === 304) return { notModified: true, pollAfterMs: pollInterval(response.headers) }
+      const value = parseObject(response.body)
+      const sha = object(value.object) ? value.object.sha : undefined
+      if (value.ref !== `refs/heads/${branch}` || !object(value.object) || value.object.type !== "commit" || !oid(sha)) {
+        return fail("unsafe")
+      }
+      return { notModified: false, value: { head: sha }, etag: header(response.headers, "etag"),
+        pollAfterMs: pollInterval(response.headers) }
+    },
+    async probeDocument(ref, branch, path, atCommit, etag) {
+      if (!safeBranch(branch) || !safePath(path) || !oid(atCommit) || etag !== undefined && !safeEtag(etag)) return fail("unsafe")
+      const { endpoint } = await verified(ref)
+      const file = `${endpoint}/contents/${segments(path)}?ref=${atCommit}`
+      const response = await apiResponse(file, ["-H", "Accept: application/vnd.github.raw+json"], undefined, etag)
+      if (response.http === 304) return { notModified: true, pollAfterMs: pollInterval(response.headers) }
+      const text = response.body
+      const size = Buffer.byteLength(text)
+      if (size > MAX_REMOTE_BYTES) return fail("unsafe")
+      const entry = parseObject(await api(file, ["-H", "Accept: application/vnd.github.object+json"]))
+      const blob = createHash("sha1").update(`blob ${size}\0`).update(text).digest("hex")
+      if (entry.type !== "file" || entry.path !== path || entry.size !== size || entry.sha !== blob) return fail("unsafe")
+      return { notModified: false, value: { text, commit: atCommit, blob }, etag: header(response.headers, "etag"),
+        pollAfterMs: pollInterval(response.headers) }
+    },
+    async read(ref, branch, path, atCommit) {
+      if (!safeBranch(branch) || !safePath(path) || atCommit !== undefined && !oid(atCommit)) return fail("unsafe")
+      const { endpoint } = await verified(ref)
+      const commit = atCommit ?? await branchHead(endpoint, branch)
+      const file = `${endpoint}/contents/${segments(path)}?ref=${commit}`
+      const text = await api(file, ["-H", "Accept: application/vnd.github.raw+json"])
+      const size = Buffer.byteLength(text)
+      if (size > MAX_REMOTE_BYTES) return fail("unsafe")
+      // Verify Git's content-addressed ID against the exact raw response; reject
+      // directory metadata or any mismatch instead of manufacturing an empty file.
+      const entry = parseObject(await api(file, ["-H", "Accept: application/vnd.github.object+json"]))
+      const blob = createHash("sha1").update(`blob ${size}\0`).update(text).digest("hex")
+      if (entry.type !== "file" || entry.path !== path || entry.size !== size || entry.sha !== blob) return fail("unsafe")
+      return { text, commit, blob }
+    },
+    async proveAbsent(ref, path, commit) {
+      if (!safePath(path) || !oid(commit)) return fail("unsafe")
+      const { endpoint } = await verified(ref)
+      const anchor = parseObject(await api(`${endpoint}/git/commits/${commit}`))
+      if (anchor.sha !== commit || !object(anchor.tree) || !oid(anchor.tree.sha)) return fail("unsafe")
+      let tree = anchor.tree.sha
+      const parts = path.split("/")
+      for (const [index, part] of parts.entries()) {
+        const listing = parseObject(await api(`${endpoint}/git/trees/${tree}`))
+        if (listing.sha !== tree || listing.truncated !== false || !Array.isArray(listing.tree) ||
+            !listing.tree.every((item) => object(item) && str(item.path))) return fail("unsafe")
+        const match = listing.tree.filter((item) => item.path === part)
+        if (!match.length) return
+        const entry = match[0]
+        if (match.length !== 1 || index === parts.length - 1 || entry.type !== "tree" || !oid(entry.sha)) return fail("unsafe")
+        tree = entry.sha
+      }
+      return fail("unsafe")
+    },
+    async commit(ref, request) {
+      const { branch, expectedHead, path, text, message } = request
+      if (!safeBranch(branch) || !safePath(path) || !oid(expectedHead) || !safeRefPart(message) ||
+          Buffer.byteLength(text) > MAX_REMOTE_BYTES) return fail("unsafe")
+      try { if (!equal(message, cleanValue(message))) return fail("unsafe") } catch { return fail("unsafe") }
+      const doc = parseObject(text)
+      if (!identifier(doc.boardId) || "error" in validateRemote(text, { boardId: doc.boardId })) return fail("unsafe")
+      const { nodeId } = await verified(ref)
+      if (!safeRefPart(nodeId) || !/^[a-z0-9_=-]+$/i.test(nodeId)) return fail("unsafe")
+      const graphql = async (request: unknown) => parseObject(await api("graphql", ["--method", "POST", "--input", "-"], JSON.stringify(request)))
+      // Resolve the global branch ID inside the already pinned repository. A
+      // name that is reused by another repository cannot redirect the mutation.
+      const lookup = await graphql({ query: FIND_BRANCH, variables: { repo: nodeId, ref: `refs/heads/${branch}` } })
+      const repository = object(lookup.data) ? lookup.data.node : undefined
+      if (repository === null) return fail("missing")
+      if (!object(repository) || repository.id !== nodeId || repository.nameWithOwner !== ref.nameWithOwner) return fail("unsafe")
+      if (repository.isPrivate !== true) return fail("private")
+      const target = repository.ref
+      if (target === null) return fail("missing")
+      if (!object(target) || !safeRefPart(target.id) || !/^[a-z0-9_=-]+$/i.test(target.id) ||
+          target.name !== branch || target.prefix !== "refs/heads/" || !object(target.target) || !oid(target.target.oid)) return fail("unsafe")
+      if (target.target.oid !== expectedHead) return fail("conflict")
+      const response = await graphql({
+        query: CREATE,
+        variables: { input: {
+          branch: { id: target.id }, expectedHeadOid: expectedHead,
+          message: { headline: message }, fileChanges: { additions: [{ path, contents: Buffer.from(text).toString("base64") }] },
+        } },
+      })
+      const mutation = object(response.data) ? response.data.createCommitOnBranch : undefined
+      const commit = object(mutation) ? mutation.commit : undefined
+      if (!object(commit) || !oid(commit.oid) || commit.oid === expectedHead) return fail("unsafe")
+      return { head: commit.oid }
+    },
+    async check(ref) {
+      const { permissions } = await verified(ref)
+      const account = parseObject(await api("user")).login
+      if (!str(account) || !/^[a-z0-9]+(?:-[a-z0-9]+)*(?:\[bot\])?$/i.test(account)) return fail("unsafe")
+      return { connected: true, private: true, account,
+        writeAccess: permissions?.admin === true || permissions?.maintain === true || permissions?.push === true ? "verified" : "unverified" }
+    },
+    async assertDescendant(ref, previous, current) {
+      if (!oid(previous) || !oid(current)) return fail("unsafe")
+      if (previous === current) return
+      const { endpoint } = await verified(ref)
+      const result = parseObject(await api(`${endpoint}/compare/${previous}...${current}?per_page=1`))
+      if (result.status !== "ahead" || !object(result.merge_base_commit) || result.merge_base_commit.sha !== previous) return fail("unsafe")
+    },
+  }
+}
+
+export function acknowledgement(document: RemoteDocument, replicaId: string, pending: readonly PendingOp[]) {
+  const confirmed = (id: string) => operationId(id)?.replicaId === replicaId && isAccepted(document.accepted, id)
+  const accepted = [...new Set(pending.filter((p) => confirmed(p.id)).map((p) => p.id))]
+  const conflicts = document.conflicts.filter((c) => confirmed(c.opId))
+  return { accepted, conflicts }
+}
+
+/** One compare-and-set attempt. On timeout or conflict, the caller must read back before retrying. */
+export async function publish(transport: Pick<GitHubTransport, "commit">, config: BoundSyncConfig,
+  pending: readonly PendingOp[], remoteValue: RemoteValue) {
+  let settings: SyncConfig
+  try { settings = validateConfig(config) } catch { return fail("unsafe") }
+  const { repo, branch, path, boardId, paused } = settings
+  const { replica } = config
+  if (!syncIdentifier(replica.id)) return fail("unsafe")
+  const { value, commit } = remoteValue
+  if (paused || !oid(commit) || value.schema !== 2 || value.boardId !== boardId) return fail("unsafe")
+  // Even an in-memory snapshot at this API boundary must pass the wire rules.
+  const base = validateRemote(stableDocument(value), { boardId })
+  if ("error" in base) return fail("unsafe")
+  const queue = new Map<string, PendingOp>()
+  for (const op of pending) {
+    const parsed = operationId(op.id)
+    if (parsed?.replicaId !== replica.id || parsed.seq !== op.seq) return fail("unsafe")
+    if (isAccepted(base.value.accepted, op.id)) continue
+    const duplicate = queue.get(op.id)
+    if (duplicate && !equal(duplicate, op)) return fail("unsafe")
+    queue.set(op.id, op)
+  }
+  const ops = [...queue.values()].sort((a, b) => a.seq - b.seq)
+  if (!ops.length) return { nextDocument: base.value, applied: [], conflicts: [], head: commit }
+  let result: ReturnType<typeof applyOps>
+  try {
+    // These cannot normally enter the durable queue. If one does, keep it
+    // unacknowledged locally rather than publishing a redacted receipt for it.
+    if (!safeTree(ops) || !equal(ops, cleanValue(ops))) return fail("unsafe")
+    result = applyOps(base.value.board, ops)
+  } catch { return fail("unsafe") }
+  const { board, applied, conflicts } = result
+  if (applied.length + conflicts.length !== ops.length) return fail("unsafe")
+  const updatedAt = ops.reduce((at, op) => stamp(op.createdAt) && op.createdAt > at ? op.createdAt : at, base.value.updatedAt)
+  const accepted = addAccepted(base.value.accepted, replica.id, [...applied, ...conflicts.map((c) => c.opId)])
+  if (!accepted) return fail("receipt_window_full")
+  if (conflicts.length > MAX_REMOTE_CONFLICTS) return fail("unsafe")
+  const text = encodeRemote(boardId, board, accepted,
+    [...base.value.conflicts, ...conflicts], updatedAt)
+  const next = validateRemote(text, { boardId })
+  if ("error" in next) return fail("unsafe")
+  const { head } = await transport.commit(repo, { branch, expectedHead: commit, path, text, message: "Update shared Kanban board" })
+  return { nextDocument: next.value, applied, conflicts, head }
+}
+
+function stableDocument(value: RemoteDocument) {
+  try { return stableStringify(value) } catch { return fail("unsafe") }
+}

@@ -1,11 +1,8 @@
 // New card dialog (Ingenium TaskCreateModal), opened from the header, a column, /card and the location menu.
 import { createSignal } from "solid-js"
-import { createCard } from "../board"
 import { ISSUE_TYPE_LABEL, ISSUE_TYPES, PRIORITIES, PRIORITY_LABEL, type IssueType, type Priority } from "../model"
-import { notifyForChange } from "../notifications"
 import type { Controller } from "./controller"
 import { errorText } from "./controller"
-import { announce } from "./notify"
 import { fieldStyle, Field } from "./theme"
 
 export function openCreateDialog(c: Controller, initial?: { title?: string; columnId?: string; parentId?: string }) {
@@ -26,7 +23,8 @@ export function openCreateDialog(c: Controller, initial?: { title?: string; colu
     const [error, setError] = createSignal<string>()
     const [busy, setBusy] = createSignal(false)
 
-    const submit = () => {
+    const submit = async () => {
+      if (busy()) return
       if (!title().trim()) {
         setError("A card needs a title.")
         return
@@ -37,14 +35,9 @@ export function openCreateDialog(c: Controller, initial?: { title?: string; colu
         return
       }
       setBusy(true)
-      let created: string | undefined
-      const before = c.board()
       try {
-        const result = c.commit(
-          (b) => {
-            const r = createCard(
-              b,
-              {
+        const result = await c.commit(
+          { kind: "create", input: {
                 title: title(),
                 columnId: columnId(),
                 assignee: assignee(),
@@ -54,16 +47,10 @@ export function openCreateDialog(c: Controller, initial?: { title?: string; colu
                 estimateMinutes: minutes,
                 description: description(),
                 parentId: initial?.parentId ?? null,
-              },
-              c.env(),
-            )
-            created = r.card.id
-            return notifyForChange(r.board, undefined, r.card, c.env())
-          },
+          } },
           { success: "Card created" },
         )
-        announce(c, before, result)
-        if (result && created) dialog.close()
+        if (result) dialog.close()
       } catch (err) {
         setError(errorText(err))
       } finally {

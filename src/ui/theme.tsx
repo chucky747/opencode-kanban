@@ -1,6 +1,7 @@
 // Host design tokens (skills/opencode-visual-design-concepts): every colour is a --v2-* token with a fallback.
-import type { JSX } from "solid-js"
+import { Show, type JSX } from "solid-js"
 import type { Priority } from "../model"
+import { usePanelLayout } from "./layout"
 
 export const text = "var(--v2-text-text-base, #e8e8e8)"
 export const muted = "var(--v2-text-text-muted, #a0a0a0)"
@@ -65,6 +66,8 @@ const sheet = `
 .kb-card[data-dragging="true"] { opacity: 0.35; }
 .kb-tab:hover:not([data-active="true"]) { color: ${text}; }
 .kb-tab:focus-visible { outline: 2px solid ${focus}; outline-offset: -2px; border-radius: 4px; }
+.kb-sync-button:hover { background-color: ${hover}; }
+.kb-sync-button:focus-visible { outline: 2px solid ${focus}; outline-offset: 2px; }
 .kb-input { outline: 1px solid transparent; outline-offset: -1px; }
 .kb-input:focus, .kb-input:focus-visible { outline-color: ${focus}; }
 .kb-input::placeholder { color: ${faint}; }
@@ -76,6 +79,8 @@ const sheet = `
 .kb-mark { background: color-mix(in srgb, ${warning} 30%, transparent); color: inherit; border-radius: 2px; }
 .kb-option[aria-selected="true"] { background-color: ${hover}; }
 .kb-md p { margin: 0 0 6px; }
+.kb-tablist { scrollbar-width: none; }
+.kb-tablist::-webkit-scrollbar { display: none; }
 `
 
 export function Styles() {
@@ -183,19 +188,42 @@ export function TabStrip<T extends string>(props: {
   label: string
   end?: JSX.Element
 }) {
+  const layout = usePanelLayout()
+  const stack = () => layout.stackToolbar()
   return (
     <div
+      data-kb-tabstrip
+      data-kb-tabstrip-layout={stack() ? "stacked" : "wide"}
       style={{
         display: "flex",
-        "align-items": "stretch",
-        gap: "12px",
-        height: "32px",
-        "border-bottom": `1px solid ${border}`,
+        "flex-wrap": "wrap",
+        "align-items": "center",
+        "column-gap": "12px",
+        "row-gap": 0,
+        "min-height": "32px",
+        "border-bottom": stack() ? "none" : `1px solid ${border}`,
         padding: "0 12px",
         "flex-shrink": 0,
+        "min-width": 0,
+        "box-sizing": "border-box",
       }}
     >
-      <div role="tablist" aria-label={props.label} style={{ display: "flex", gap: "12px" }}>
+      <div
+        role="tablist"
+        aria-label={props.label}
+        data-kb-tablist
+        class="kb-tablist"
+        style={{
+          display: "flex",
+          gap: "12px",
+          "min-height": "32px",
+          "align-items": "stretch",
+          "flex-shrink": 0,
+          "max-width": "100%",
+          overflow: "auto",
+          ...(stack() ? { flex: "1 1 100%", "border-bottom": `1px solid ${border}` } : {}),
+        }}
+      >
         {props.tabs.map((tab) => (
           <button
             type="button"
@@ -212,41 +240,90 @@ export function TabStrip<T extends string>(props: {
               "box-shadow": props.active === tab.id ? `inset 0 -1px 0 ${faint}` : "none",
               ...font.body,
               "font-family": "inherit",
+              "white-space": "nowrap",
+              "flex-shrink": 0,
+              height: "32px",
+              "box-sizing": "border-box",
             }}
           >
             {tab.label}
           </button>
         ))}
       </div>
-      <div style={{ flex: 1 }} />
-      <div style={{ display: "flex", "align-items": "center", gap: "6px", "min-width": 0 }}>{props.end}</div>
+      <Show when={props.end}>
+        <div
+          data-kb-tab-toolbar
+          data-tight={layout.tight() ? "true" : "false"}
+          class="kb-toolbar"
+          style={{
+            display: "flex",
+            "flex-wrap": "wrap",
+            "align-items": "center",
+            "justify-content": "flex-end",
+            gap: "6px",
+            "min-width": 0,
+            ...(stack() ? { flex: "1 1 100%", padding: "6px 0" } : { flex: "1 1 240px", "margin-left": "auto" }),
+          }}
+        >
+          {props.end}
+        </div>
+      </Show>
     </div>
   )
 }
 
 /** The one header bar of a screen: back on the left, title, actions on the right. */
 export function HeaderBar(props: { back?: () => void; ctx: any; title: JSX.Element; meta?: JSX.Element; actions?: JSX.Element }) {
+  const layout = usePanelLayout()
+  const narrow = () => layout.narrow()
   return (
     <div
+      data-kb-header
+      data-kb-header-layout={narrow() ? "narrow" : "wide"}
       style={{
         display: "flex",
+        "flex-wrap": "wrap",
         "align-items": "center",
-        gap: "8px",
+        "column-gap": "8px",
+        "row-gap": "6px",
         padding: "8px 12px",
         "min-height": "44px",
         "box-sizing": "border-box",
         "border-bottom": `1px solid ${border}`,
         "flex-shrink": 0,
+        "min-width": 0,
       }}
     >
       {props.back ? <props.ctx.ui.IconButton icon="arrow-left" label="Back" size="small" onClick={props.back} /> : null}
-      <div style={{ display: "flex", "flex-direction": "column", "min-width": 0, flex: 1 }}>
-        <div style={{ color: text, ...font.screen, overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>
-          {props.title}
-        </div>
-        {props.meta ? <div style={{ color: faint, ...font.meta }}>{props.meta}</div> : null}
+      <div
+        data-kb-header-title
+        style={{
+          display: "flex",
+          "flex-direction": "column",
+          "min-width": narrow() ? 0 : "160px",
+          flex: narrow() ? "1 1 0%" : "1 1 200px",
+        }}
+      >
+        <div style={{ color: text, ...font.screen, "overflow-wrap": "anywhere" }}>{props.title}</div>
+        {props.meta ? <div style={{ color: faint, ...font.meta, "overflow-wrap": "anywhere" }}>{props.meta}</div> : null}
       </div>
-      <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-shrink": 0 }}>{props.actions}</div>
+      <Show when={props.actions}>
+        <div
+          data-kb-header-actions
+          style={{
+            display: "flex",
+            "flex-wrap": "wrap",
+            "align-items": "center",
+            "justify-content": "flex-end",
+            gap: "6px",
+            "min-width": 0,
+            "max-width": "100%",
+            ...(narrow() ? { flex: "1 1 100%" } : { flex: "0 1 auto", "margin-left": "auto" }),
+          }}
+        >
+          {props.actions}
+        </div>
+      </Show>
     </div>
   )
 }

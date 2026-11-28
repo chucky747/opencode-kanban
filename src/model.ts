@@ -107,6 +107,8 @@ export interface Comment {
   parentId: string | null
   author: string
   body: string
+  kind?: "delivery"
+  sessionID?: string
   /** reaction glyph → actors who reacted */
   reactions: Record<string, string[]>
   createdAt: string
@@ -224,7 +226,7 @@ function normalizeColumn(raw: unknown): Column | undefined {
   }
 }
 
-function normalizeCard(raw: unknown, columns: Column[]): Card | undefined {
+function normalizeCard(raw: unknown, columns: Column[], preserveUnknownColumns: boolean): Card | undefined {
   const value = obj(raw)
   const id = str(value.id)
   if (!id) return undefined
@@ -233,7 +235,7 @@ function normalizeCard(raw: unknown, columns: Column[]): Card | undefined {
   const type = str(value.issueType ?? value.issue_type, "task")
   return {
     id,
-    columnId: columns.some((column) => column.id === columnId) ? columnId : (columns[0]?.id ?? "todo"),
+    columnId: preserveUnknownColumns || columns.some((column) => column.id === columnId) ? columnId : (columns[0]?.id ?? "todo"),
     rank: str(value.rank),
     title: str(value.title, "Untitled"),
     description: str(value.description),
@@ -266,7 +268,7 @@ function normalizeCard(raw: unknown, columns: Column[]): Card | undefined {
  * Upgrades any earlier or foreign shape to the current board. Accepts the Ingenium `board_config` row
  * (`columns` / `custom_field_defs` as JSON text, `wip_limit`) as well as older versions of this document.
  */
-export function migrate(input: unknown): Board {
+export function migrate(input: unknown, { preserveUnknownColumns = false } = {}): Board {
   const value = obj(input)
   const rawColumns = arr(parseMaybeJson(value.columns))
   // Ingenium sorted by `order` when it was present; the 020 default JSON has none, so keep listed order.
@@ -293,7 +295,7 @@ export function migrate(input: unknown): Board {
     })
     .filter((def): def is CustomFieldDef => !!def)
   const cards = arr(value.cards ?? value.tasks)
-    .map((card) => normalizeCard(card, finalColumns))
+    .map((card) => normalizeCard(card, finalColumns, preserveUnknownColumns))
     .filter((card): card is Card => !!card)
   const board: Board = {
     version: BOARD_VERSION,
@@ -315,6 +317,8 @@ export function migrate(input: unknown): Board {
           parentId: strOrNull(c.parentId ?? c.parent_comment_id),
           author: str(c.author, "Anonymous"),
           body: str(c.body),
+          ...(c.kind === "delivery" ? { kind: "delivery" as const } : {}),
+          ...(typeof c.sessionID === "string" ? { sessionID: c.sessionID } : {}),
           reactions,
           createdAt: str(c.createdAt ?? c.created_at),
           editedAt: strOrNull(c.editedAt ?? c.edited_at),
@@ -360,7 +364,7 @@ export function migrate(input: unknown): Board {
 export type Decoded = { board: Board; error?: string }
 
 /** Decodes the stored JSON text. An empty store is a fresh board; unreadable text is reported, never repaired. */
-export function decodeBoard(raw: string | undefined): Decoded {
+export function decodeBoard(raw: string | undefined, options?: Parameters<typeof migrate>[1]): Decoded {
   if (!raw || !raw.trim()) return { board: emptyBoard() }
   let parsed: unknown
   try {
@@ -378,7 +382,7 @@ export function decodeBoard(raw: string | undefined): Decoded {
       error: `The saved board was written by a newer version (format ${version}); update the plugin to open it.`,
     }
   }
-  return { board: migrate(parsed) }
+  return { board: migrate(parsed, options) }
 }
 
 export function encodeBoard(board: Board): string {

@@ -3,23 +3,17 @@
 import { For, Show, createEffect, createMemo, createSignal, on, onMount } from "solid-js"
 import {
   activityFor,
-  addComment,
-  addLink,
   ancestors,
   children,
   describeActivity,
-  editComment,
   evaluateFormula,
   fieldValuesByName,
   getCard,
   LINK_LABEL,
   linksFor,
   parentCandidates,
-  removeLink,
   threads,
   timeDonut,
-  toggleReaction,
-  updateCard,
   validateField,
   type CardPatch,
 } from "../board"
@@ -35,12 +29,10 @@ import {
   type Priority,
   REACTIONS,
 } from "../model"
-import { notifyForChange, notifyForComment } from "../notifications"
 import { quickFind } from "../quickfind"
 import { confirmDelete } from "./board"
 import type { Controller } from "./controller"
 import { MentionTextarea } from "./mention-input"
-import { announce } from "./notify"
 import { loadAgents, openLinkedChat, openStartSessionDialog } from "./session-link"
 import { LinkedStatuses } from "./swarm"
 import {
@@ -137,7 +129,8 @@ export function CardDetail(props: { c: Controller; cardId: string; onBack: () =>
     return !!d && !!current && JSON.stringify(d) !== JSON.stringify(draftOf(current))
   })
 
-  const save = () => {
+  const save = async () => {
+    if (saving()) return
     const d = draft()
     const current = card()
     if (!d || !current) return
@@ -181,15 +174,10 @@ export function CardDetail(props: { c: Controller; cardId: string; onBack: () =>
       customFields: custom,
     }
     setSaving(true)
-    const before = c.board()
-    const next = c.commit(
-      (b) => {
-        const updated = updateCard(b, current.id, patch, c.env())
-        return notifyForChange(updated, current, getCard(updated, current.id)!, c.env())
-      },
+    const next = await c.commit(
+      { kind: "update", id: current.id, patch },
       { success: "Card saved" },
     )
-    announce(c, before, next)
     setSaving(false)
     if (next) {
       const saved = getCard(next, current.id)
@@ -588,8 +576,8 @@ function Links(props: { c: Controller; card: Card; onOpen: (id: string) => void 
     ),
   )
   const links = () => linksFor(c.board(), props.card.id)
-  const add = (linkedId: string) => {
-    const linked = c.commit((b) => addLink(b, props.card.id, linkedId, type(), c.env()), { success: "Link added" })
+  const add = async (linkedId: string) => {
+    const linked = await c.commit({ kind: "addLink", id: props.card.id, linkedId, type: type() }, { success: "Link added" })
     if (linked) setQuery("")
   }
   return (
@@ -605,7 +593,7 @@ function Links(props: { c: Controller; card: Card; onOpen: (id: string) => void 
               icon="close"
               size="small"
               label="Remove link"
-              onClick={() => c.commit((b) => removeLink(b, link.id, c.env()), { success: "Link removed" })}
+              onClick={() => void c.commit({ kind: "removeLink", id: link.id }, { success: "Link removed" })}
             />
           </Row>
         )}
@@ -735,16 +723,11 @@ function Comments(props: { c: Controller; card: Card; agents: () => string[] }) 
   const [replyBody, setReplyBody] = createSignal("")
   const [editing, setEditing] = createSignal<string>()
   const [editBody, setEditBody] = createSignal("")
-  const post = (text: string, parent: string | null, done: () => void) => {
-    const before = c.board()
-    const next = c.commit(
-      (b) => {
-        const result = addComment(b, props.card.id, text, c.env(), parent)
-        return notifyForComment(result.board, props.card.id, text, c.env())
-      },
+  const post = async (text: string, parent: string | null, done: () => void) => {
+    const next = await c.commit(
+      { kind: "comment", id: props.card.id, body: text, parentId: parent },
       { success: "Comment added" },
     )
-    announce(c, before, next)
     if (next) done()
   }
   const Comment = (p: { comment: import("../model").Comment; reply?: boolean }) => (
@@ -772,8 +755,8 @@ function Comments(props: { c: Controller; card: Card; agents: () => string[] }) 
             </c.ctx.ui.Button>
             <c.ctx.ui.Button
               size="small"
-              onClick={() => {
-                if (c.commit((b) => editComment(b, p.comment.id, editBody(), c.env()), { success: "Comment updated" })) setEditing(undefined)
+              onClick={async () => {
+                if (await c.commit({ kind: "editComment", id: p.comment.id, body: editBody() }, { success: "Comment updated" })) setEditing(undefined)
               }}
             >
               Save comment
@@ -791,7 +774,7 @@ function Comments(props: { c: Controller; card: Card; agents: () => string[] }) 
                 size="small"
                 variant={mine() ? "neutral" : "ghost-muted"}
                 aria-pressed={mine()}
-                onClick={() => c.commit((b) => toggleReaction(b, p.comment.id, glyph, c.user), { quiet: true })}
+                onClick={() => void c.commit({ kind: "react", id: p.comment.id, glyph }, { quiet: true })}
               >
                 {who().length ? `${glyph} ${who().length}` : glyph}
               </c.ctx.ui.Button>

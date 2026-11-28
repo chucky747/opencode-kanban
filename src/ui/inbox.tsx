@@ -1,6 +1,6 @@
 // Notification list (Ingenium NotificationBell): assignments and mentions, unread first, mark read.
 import { For, Show } from "solid-js"
-import { describeNotification, markAllRead, markRead, sortedNotifications, unread } from "../notifications"
+import { describeNotification, sortedNotifications, unread } from "../notifications"
 import type { Controller } from "./controller"
 import { Dot, EmptyState, faint, focus, font, HeaderBar, muted, relativeTime, text } from "./theme"
 
@@ -19,7 +19,7 @@ export function InboxView(props: { c: Controller; onBack: () => void; onOpen: (i
             size="small"
             variant="contrast"
             disabled={!unread(c.board()).length}
-            onClick={() => c.commit((b) => markAllRead(b, c.env()), { success: "All marked read" })}
+            onClick={() => void c.commit({ kind: "markAllRead" }, { success: "All marked read" })}
           >
             Mark all read
           </c.ctx.ui.Button>
@@ -39,7 +39,7 @@ export function InboxView(props: { c: Controller; onBack: () => void; onOpen: (i
                 class="kb-link"
                 style={{ flex: 1, color: n.readAt ? muted : text, ...font.body, "text-decoration": "none" }}
                 onClick={() => {
-                  if (!n.readAt) c.commit((b) => markRead(b, n.id, c.env()), { quiet: true })
+                  if (!n.readAt) void c.commit({ kind: "markRead", id: n.id }, { quiet: true })
                   props.onOpen(n.cardId)
                 }}
               >
@@ -47,7 +47,7 @@ export function InboxView(props: { c: Controller; onBack: () => void; onOpen: (i
               </button>
               <span style={{ color: faint, ...font.meta }}>{relativeTime(n.at)}</span>
               <Show when={!n.readAt}>
-                <c.ctx.ui.Button size="small" variant="ghost-muted" onClick={() => c.commit((b) => markRead(b, n.id, c.env()), { quiet: true })}>
+                <c.ctx.ui.Button size="small" variant="ghost-muted" onClick={() => void c.commit({ kind: "markRead", id: n.id }, { quiet: true })}>
                   Mark read
                 </c.ctx.ui.Button>
               </Show>

@@ -646,6 +646,8 @@ export function addComment(
   body: string,
   env: Env,
   parentId: string | null = null,
+  kind?: "delivery",
+  sessionID?: string,
 ): { board: Board; comment: Comment } {
   if (!body.trim()) throw new BoardError("Write something first.")
   const next = clone(board)
@@ -662,6 +664,8 @@ export function addComment(
     parentId,
     author: env.actor,
     body: body.trim(),
+    ...(kind && { kind }),
+    ...(sessionID && { sessionID }),
     reactions: {},
     createdAt: env.now(),
     editedAt: null,

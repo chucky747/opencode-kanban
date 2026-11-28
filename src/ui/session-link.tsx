@@ -1,6 +1,6 @@
 // Start an OpenCode session from a card (replaces Ingenium "Dispatch as Job").
 import { createEffect, createSignal, Show } from "solid-js"
-import { linkSession, sessionPrompt } from "../board"
+import { sessionPrompt } from "../board"
 import type { Card } from "../model"
 import { locationKey, type ProjectLocation } from "../store"
 import { useSwarm } from "../swarm-contract"
@@ -16,9 +16,9 @@ export interface StartResult {
 /** Creates a session in the board's project directory, sends the prompt, links it to the card and opens it. */
 export async function startSession(c: Controller, card: Card, prompt: string, target?: ProjectLocation): Promise<StartResult> {
   const source = c.location()
-  const board = c.handle()
+  const owningSession = c.sessionID()
   const location = target ?? source
-  if (!location || !source || !board?.ready()) throw new Error("This board has no project directory yet.")
+  if (!location || !source || !owningSession || !c.ready() || c.error()) throw new Error("This board is not ready.")
   const server = c.ctx.servers.get(location.server)
   if (!server || server.connected === false || server.compatible === false) throw new Error("That OpenCode server is not connected or compatible.")
   const create = server.client?.session?.create
@@ -32,11 +32,10 @@ export async function startSession(c: Controller, card: Card, prompt: string, ta
   if (!sessionID) throw new Error("The server did not return a session.")
   await server.client.session.prompt({ sessionID, text: prompt })
   const now = new Date().toISOString()
-  const doc = board.read()
   const link = { sessionID, server: location.server, title: card.title, createdAt: now }
-  // Capture the owning board before the remote request. The user can switch projects during that request.
-  const linked = !doc.error && doc.board.cards.some((item) => item.id === card.id) &&
-    board.write(linkSession(doc.board, card.id, link, c.env()))
+  // Never write a link to another board if the user switched projects during dispatch.
+  const linked = c.sessionID() === owningSession && locationKey(c.location() ?? location) === locationKey(source) &&
+    await c.commit({ kind: "linkSession", id: card.id, link }, { quiet: true })
   c.ctx.tabs.open({ server: location.server, id: sessionID }, { focus: true })
   if (!linked) throw new Error("The chat opened, but the original card could no longer be linked.")
   return { sessionID }

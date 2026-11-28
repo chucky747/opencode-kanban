@@ -2,17 +2,12 @@
 import { For, Show, createMemo, createSignal, onCleanup, type Accessor } from "solid-js"
 import {
   avatarHue,
-  bulkMove,
-  bulkSet,
   columnCards,
   counts,
-  createCard,
-  deleteCard,
   filterCards,
   groupCards,
   initials,
   isOverdue,
-  moveCard,
   timePie,
   wipState,
   type Lane,
@@ -21,6 +16,8 @@ import {
 import { arrowDirection, dropIndex, keyboardMove, laneIndexToColumnIndex, passedThreshold, resolveDrop } from "../dnd"
 import { type Card, ISSUE_TYPE_LABEL, PRIORITIES, PRIORITY_LABEL, type Priority } from "../model"
 import type { Controller } from "./controller"
+import { usePanelLayout } from "./layout"
+import { BOARD_COLUMN_GAP, BOARD_COLUMN_MIN, boardMinWidth } from "./responsive"
 import { openStartSessionDialog } from "./session-link"
 import {
   border,
@@ -70,14 +67,16 @@ export function confirmDelete(c: Controller, card: Card, after?: () => void) {
       confirm: "Delete",
       danger: true,
     })
-    .then((ok: boolean) => {
+    .then(async (ok: boolean) => {
       if (!ok) return
-      if (c.commit((b) => deleteCard(b, card.id), { undo: "Card deleted" })) after?.()
+      if (await c.commit({ kind: "delete", id: card.id }, { undo: "Card deleted" })) after?.()
     })
 }
 
 export function BoardView(props: BoardViewProps) {
   const c = props.c
+  const layout = usePanelLayout()
+  const stacked = () => layout.stackBoard()
   const board = c.board
   const visible = createMemo(() => filterCards(board().cards, c.filters()))
   const lanes = createMemo<Lane[]>(() => groupCards(board(), visible(), props.swimlane()))
@@ -101,7 +100,7 @@ export function BoardView(props: BoardViewProps) {
     const column = board().columns.find((x) => x.id === columnId)
     if (!card || !column) return
     const across = card.columnId !== columnId
-    c.commit((b) => moveCard(b, cardId, columnId, index, c.env()), {
+    void c.commit({ kind: "move", id: cardId, columnId, index }, {
       undo: across ? `Moved to ${column.name}` : "Card reordered",
     })
   }
@@ -135,10 +134,14 @@ export function BoardView(props: BoardViewProps) {
         width: rect.width,
       })
     }
-    // Scroll the board when dragging near its edges.
+    // Scroll the board when dragging near its edges: vertically when the columns stack, horizontally
+    // when they sit side by side.
     if (scroller) {
       const box = scroller.getBoundingClientRect()
-      if (event.clientX < box.left + 32) scroller.scrollLeft -= 16
+      if (stacked()) {
+        if (event.clientY < box.top + 32) scroller.scrollTop -= 16
+        else if (event.clientY > box.bottom - 32) scroller.scrollTop += 16
+      } else if (event.clientX < box.left + 32) scroller.scrollLeft -= 16
       else if (event.clientX > box.right - 32) scroller.scrollLeft += 16
     }
     setDrag((d) => (d ? { ...d, x: event.clientX, y: event.clientY, target: targetAt(event.clientX, event.clientY, d.cardId) } : d))
@@ -214,14 +217,14 @@ export function BoardView(props: BoardViewProps) {
     props.setSelected(next)
   }
 
-  const addInline = (columnId: string) => {
+  const addInline = async (columnId: string) => {
     const title = addTitle().trim()
     if (!title) return
-    const ok = c.commit((b) => createCard(b, { title, columnId }, c.env()).board, { success: "Card added" })
-    if (ok) setAddTitle("")
+    const ok = await c.commit({ kind: "create", input: { title, columnId } }, { success: "Card added" })
+    if (ok && addTitle().trim() === title) setAddTitle("")
   }
 
-  const applyBulk = () => {
+  const applyBulk = async () => {
     const ids = [...props.selected()]
     if (!ids.length) return
     const col = bulkColumn()
@@ -231,13 +234,8 @@ export function BoardView(props: BoardViewProps) {
       c.ctx.toast.show({ variant: "error", title: "Choose a column, priority or assignee to apply" })
       return
     }
-    const ok = c.commit(
-      (b) => {
-        let next = b
-        if (col) next = bulkMove(next, ids, col, c.env())
-        if (pri || who) next = bulkSet(next, ids, { ...(pri ? { priority: pri } : {}), ...(who ? { assignee: who } : {}) }, c.env())
-        return next
-      },
+    const ok = await c.commit(
+      { kind: "bulk", ids, ...(col && { columnId: col }), ...(pri && { priority: pri }), ...(who && { assignee: who }) },
       { undo: `Updated ${ids.length} card${ids.length === 1 ? "" : "s"}` },
     )
     if (ok) {
@@ -427,7 +425,7 @@ export function BoardView(props: BoardViewProps) {
       return t && t.columnId === p.columnId && t.lane === p.lane.key ? t.index : undefined
     }
     const others = () => cards().filter((card) => card.id !== drag()?.cardId)
-    const showHeader = () => props.swimlane() === "none" || p.index === 0
+    const showHeader = () => stacked() || props.swimlane() === "none" || p.index === 0
     return (
       <div
         data-kb-column={p.columnId}
@@ -443,13 +441,14 @@ export function BoardView(props: BoardViewProps) {
           "border-radius": "var(--radius-lg, 8px)",
           "box-shadow": target() !== undefined ? `0 0 0 1px ${focus}` : `0 0 0 0.5px ${border}`,
           "min-height": "64px",
+          "min-width": 0,
           "box-sizing": "border-box",
         }}
       >
         <Show when={showHeader()}>
           <div style={{ display: "flex", "align-items": "center", gap: "6px", "min-height": "24px" }}>
             <Dot color={columnTone(board().columns.indexOf(column()), board().columns.length, column().done)} />
-            <span style={{ color: text, ...font.title, flex: 1, overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>
+            <span style={{ color: text, ...font.title, flex: 1, "min-width": 0, "overflow-wrap": "anywhere" }}>
               {column().name}
             </span>
             <span
@@ -522,7 +521,11 @@ export function BoardView(props: BoardViewProps) {
     )
   }
 
-  const template = () => `repeat(${board().columns.length}, minmax(240px, 1fr))`
+  const template = () =>
+    stacked()
+      ? "minmax(0, 1fr)"
+      : `repeat(${board().columns.length}, minmax(${BOARD_COLUMN_MIN}px, 1fr))`
+  const wideMinWidth = () => `${boardMinWidth(board().columns.length)}px`
   const dragged = () => {
     const d = drag()
     return d ? board().cards.find((card) => card.id === d.cardId) : undefined
@@ -536,27 +539,50 @@ export function BoardView(props: BoardViewProps) {
         role="region"
         aria-label="Kanban board"
         tabIndex={0}
-        style={{ flex: 1, "min-width": 0, "max-width": "100%", overflow: "auto", "overscroll-behavior-x": "contain", padding: "12px" }}
+        data-kb-board-layout={stacked() ? "stacked" : "wide"}
+        style={{
+          flex: 1,
+          "min-width": 0,
+          "max-width": "100%",
+          overflow: "auto",
+          "overscroll-behavior-x": "contain",
+          padding: "12px",
+        }}
       >
         <Show when={visible().length || !board().cards.length} fallback={<EmptyState title="No cards match" body="Clear the search or filters to see every card." />}>
-          <div style={{ display: "flex", "flex-direction": "column", gap: "16px", width: "max-content", "min-width": "100%" }}>
+          <div
+            data-kb-board-list
+            style={{
+              display: "flex",
+              "flex-direction": "column",
+              gap: "16px",
+              width: "100%",
+              "min-width": stacked() ? 0 : wideMinWidth(),
+            }}
+          >
             <For each={lanes()}>
               {(lane, laneIndex) => (
-                <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
+                <div data-kb-board-lane={lane.key} style={{ display: "flex", "flex-direction": "column", gap: "8px", "min-width": 0 }}>
                   <Show when={props.swimlane() !== "none"}>
-                    <div style={{ color: muted, ...font.title, display: "flex", gap: "8px", "align-items": "baseline" }}>
-                      {lane.label}
+                    <div style={{ color: muted, ...font.title, display: "flex", gap: "8px", "align-items": "baseline", "min-width": 0 }}>
+                      <span style={{ "min-width": 0, "overflow-wrap": "anywhere" }}>{lane.label}</span>
                       <span style={{ color: faint, ...font.meta }}>{lane.cards.length}</span>
                     </div>
                   </Show>
-                  <div style={{ display: "grid", "grid-template-columns": template(), gap: "16px", "align-items": "start" }}>
+                  <div
+                    data-kb-board-grid
+                    style={{ display: "grid", "grid-template-columns": template(), gap: `${BOARD_COLUMN_GAP}px`, "align-items": "start", "min-width": 0 }}
+                  >
                     <For each={board().columns}>{(column) => <ColumnView columnId={column.id} lane={lane} index={laneIndex()} />}</For>
                   </div>
                 </div>
               )}
             </For>
             <Show when={!lanes().length}>
-              <div style={{ display: "grid", "grid-template-columns": template(), gap: "16px", "align-items": "start" }}>
+              <div
+                data-kb-board-grid
+                style={{ display: "grid", "grid-template-columns": template(), gap: `${BOARD_COLUMN_GAP}px`, "align-items": "start", "min-width": 0 }}
+              >
                 <For each={board().columns}>
                   {(column) => <ColumnView columnId={column.id} lane={{ key: "all", label: "", cards: [] }} index={0} />}
                 </For>

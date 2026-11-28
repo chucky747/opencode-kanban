@@ -1,0 +1,170 @@
+import { encodeBoard, emptyBoard } from "../model"
+import { commitId, repoName, targetKey, validateConfig, type SyncConfig } from "./config"
+import { DEFAULT_REMOTE_PATH, encodeRemote, GitHubError, MAX_REMOTE_BYTES, validateRemote, type GitHubTransport } from "./github"
+import { cleanValue, equal, projectBoard } from "./projection"
+import type { WorkerStore } from "./worker"
+
+export type PreviewDraft = { repository: string; branch: string }
+type Dependencies = {
+  transport: GitHubTransport
+  store: Pick<WorkerStore, "inspect" | "setConfig" | "reconcile">
+  readConfig: () => Promise<SyncConfig | undefined>
+  backup: (doc: string, version: number) => Promise<string>
+  changed: (version: number) => void
+  makeBoardId: () => string
+  projectKey?: string
+  checkout?: string
+}
+const error = (message: string): never => { throw new Error(message) }
+type Snapshot = Awaited<ReturnType<Dependencies["store"]["inspect"]>>
+const missing = (e: unknown) => e instanceof GitHubError && e.code === "missing"
+const connecting = new Set<string | object>()
+
+export function bindingActions(deps: Dependencies) {
+  const { transport } = deps
+  async function inspect(config: SyncConfig, current: Snapshot, discoverBoardId = false) {
+    const { repo, branch, path } = config
+    const access = await transport.check(repo)
+    if (!access.connected || !access.private) throw new GitHubError("private")
+    const head = await transport.head(repo, branch)
+    if (!head) throw new GitHubError("missing")
+    if (!commitId(head)) throw new GitHubError("unsafe")
+    let remote
+    let downloaded
+    try { downloaded = await transport.read(repo, branch, path, head) } catch (error) {
+      if (!missing(error) || !transport.proveAbsent) throw error
+      await transport.proveAbsent(repo, path, head)
+    }
+    if (downloaded) {
+      if (downloaded.commit !== head || Buffer.byteLength(downloaded.text) > MAX_REMOTE_BYTES) throw new GitHubError("unsafe")
+      let boardId = config.boardId
+      if (discoverBoardId) {
+        try { boardId = JSON.parse(downloaded.text)?.boardId } catch { throw new GitHubError("unsafe") }
+      }
+      const decoded = validateRemote(downloaded.text, { boardId })
+      if ("error" in decoded) throw new GitHubError(decoded.error === "schema" ? "schema" : "unsafe")
+      remote = decoded.value
+    }
+    const local = current?.board ?? emptyBoard()
+    const projection = projectBoard(local, deps.checkout)
+    return { local, projection, access, head, remote }
+  }
+
+  async function preview(draft?: PreviewDraft) {
+    let config = await deps.readConfig()
+    const current = await deps.store.inspect()
+    if (current?.error) error("Export and recover the unreadable board before connecting.")
+    if (draft) {
+      if (config) error("Disconnect the saved connection before testing another target.")
+      const name = draft.repository.trim().replace(/^https:\/\/github\.com\//i, "").replace(/\/$/, "")
+      if (name.length > 512 || !repoName.test(name) || draft.branch.length > 512) throw new GitHubError("unsafe")
+      try { cleanValue(draft) } catch { throw new GitHubError("unsafe") }
+      const found = await transport.locate?.(name)
+      if (!found) return error("This server cannot look up a GitHub repository.")
+      const saved = current?.sync?.config
+      const branch = draft.branch.trim() || found.defaultBranch
+      const prior = saved && saved.repo.id === found.repo.id && saved.branch === branch ? saved : undefined
+      config = validateConfig({
+        ...(prior ? validateConfig(prior) : {
+          version: 1, boardId: deps.makeBoardId(), path: DEFAULT_REMOTE_PATH, intervalMs: 60_000, paused: false, replica: { name: "Desktop" },
+        }),
+        repo: found.repo, branch,
+      })
+    }
+    if (!config) return error("Select a repository to test.")
+    const saved = current?.sync?.config
+    if (saved && targetKey(saved) !== targetKey(config)) error("The retained history belongs to a different connection.")
+    const info = await inspect(config, current, Boolean(draft) && !saved)
+    config = { ...config, boardId: info.remote?.boardId ?? config.boardId }
+    const ordered = (board: typeof info.projection.board) => ({
+      cards: board.cards.length, comments: board.comments.length,
+      columns: board.columns.map(({ id }) => {
+        const ids = new Set(board.cards.filter((card) => card.columnId === id).map((card) => card.id))
+        return { cards: ids.size, comments: board.comments.filter((c) => ids.has(c.cardId)).length }
+      }),
+    })
+    return {
+      config, ...info.access, head: info.head, remotePresent: !!info.remote,
+      local: ordered(info.projection.board), ...(info.remote && { remote: ordered(info.remote.board) }),
+      version: current?.version ?? 0, localEmpty: equal(info.local, emptyBoard()),
+      quarantine: info.projection.quarantined.length, reconnect: !!saved,
+      excluded: {
+        sessionLinks: info.local.cards.reduce((n, card) => n + card.sessions.length, 0),
+        commentSessions: info.local.comments.filter((c) => !!c.sessionID).length,
+        notifications: info.local.notifications.length,
+        rewrittenTexts: info.projection.rewrittenTexts,
+      },
+    }
+  }
+
+  type Setup = { checkout?: string; expectedVersion: number }
+  async function seed(config: SyncConfig, head: string, board: ReturnType<typeof projectBoard>["board"],
+    setup: Setup, sameSettings: () => Promise<void>) {
+    const result = await transport.commit(config.repo, {
+      branch: config.branch, path: config.path, expectedHead: head,
+      text: encodeRemote(config.boardId, board, {}, []), message: "Seed Kanban board",
+    })
+    if (!commitId(result.head) || result.head === head) throw new GitHubError("unsafe")
+    await sameSettings()
+    await deps.store.setConfig(config, { ...setup, seed: { head: result.head, board } })
+  }
+
+  async function join(config: SyncConfig, head: string, remote: NonNullable<Awaited<ReturnType<typeof inspect>>["remote"]>,
+    setup: Setup) {
+    await deps.store.setConfig(config, { ...setup, join: {
+      head, board: remote.board, accepted: remote.accepted, conflicts: remote.conflicts,
+    } })
+  }
+
+  async function bind() {
+    const key = deps.projectKey ?? deps
+    if (connecting.has(key)) return error("Kanban is already connecting this board.")
+    connecting.add(key)
+    try {
+      const config = await deps.readConfig()
+      if (!config) return error("Save owner settings for this project before connecting.")
+      if (config.paused) return error("Resume this connection before setting up sync.")
+      const current = await deps.store.inspect()
+      if (current?.error) return error("Export and recover the unreadable board before connecting.")
+      const prior = current?.sync?.config
+      if (prior) {
+        if (targetKey(prior) !== targetKey(config)) return error("The retained history belongs to a different connection.")
+        // Reconnecting a previously seeded or joined board is not another seed.
+        const { projection, remote, head } = await inspect(config, current)
+        if (!remote || projection.quarantined.length) return error("The saved connection has no shared document or contains quarantined data.")
+        const previous = current?.sync?.receipt.head
+        if (previous && previous !== head) await transport.assertDescendant(config.repo, previous, head)
+        if (!equal(config, await deps.readConfig())) return error("Owner settings changed; preview the connection again.")
+        const result = await deps.store.reconcile(config, { ...remote, expectedHead: previous ?? null, head }, deps.checkout)
+        if (result.changedVersion !== undefined) deps.changed(result.changedVersion)
+        return
+      }
+      const version = current?.version ?? 0
+      const sameSettings = async () => {
+        if (!equal(config, await deps.readConfig())) error("Owner settings changed; preview the connection again.")
+      }
+      const { local, projection, access, head, remote } = await inspect(config, current)
+      if (projection.quarantined.length) return error("The board has quarantined data. Review it before connecting.")
+      if (config.mode === "seed" ? !!remote : !remote) return error(config.mode === "seed"
+        ? "The shared document already exists. Seed would overwrite it." : "There is no shared document to join.")
+      if (config.approval && (config.approval.head !== head || config.approval.version !== version)) {
+        return error("The local board or remote head changed. Disconnect the setup entry and preview again.")
+      }
+      if (config.mode !== "seed" && !equal(local, emptyBoard()) && !config.approval) {
+        return error("Confirm replacement of this local board in owner settings before joining.")
+      }
+      if (config.mode === "seed" && access.writeAccess !== "verified") return error("GitHub write permission was not verified.")
+      await sameSettings()
+      await deps.backup(current?.doc ?? encodeBoard(local), version)
+      if ((await deps.store.inspect())?.version !== current?.version) return error("The board changed; preview the connection again.")
+      await sameSettings()
+      const setup = { checkout: deps.checkout, expectedVersion: version }
+      if (remote) await join(config, head, remote, setup)
+      else await seed(config, head, projection.board, setup, sameSettings)
+      const updated = await deps.store.inspect()
+      if (updated && updated.version !== version) deps.changed(updated.version)
+    } finally { connecting.delete(key) }
+  }
+
+  return { preview, bind }
+}

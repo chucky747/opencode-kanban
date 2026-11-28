@@ -19,20 +19,42 @@ export interface ProjectLocation {
   directory: string
 }
 
+/** The fields the host reports for a session that identify its project and directory. */
+export interface SessionLocationFields {
+  server?: { id: string } | undefined
+  id?: string
+  directory?: string
+  location?: { directory: string } | undefined
+  project?: { id?: string; worktree?: string } | undefined
+  listedProject?: { id?: string; worktree?: string } | undefined
+}
+
+/** The host uses the `global` sentinel for a directory that is not a repository project; its worktree is not a scope. */
+function sentinel(session: SessionLocationFields) {
+  return session.project?.id === "global" || session.listedProject?.id === "global"
+}
+
 /**
  * The project a session belongs to: the project root when the app knows it (so worktrees of one project share a
  * board), else the session's own directory. Undefined until the session reports a directory.
+ * A `global`-sentinel session is keyed by its own path, never by the sentinel's worktree.
  */
-export function projectLocation(session: {
-  server: { id: string }
-  directory?: string
-  project?: { worktree?: string } | undefined
-  listedProject?: { worktree?: string } | undefined
-}): ProjectLocation | undefined {
-  const directory = session.project?.worktree || session.listedProject?.worktree || session.directory
+export function projectLocation(session: SessionLocationFields & { server: { id: string } }): ProjectLocation | undefined {
+  const directory = (!sentinel(session) && (session.project?.worktree || session.listedProject?.worktree)) ||
+    session.directory || session.location?.directory
   if (!directory) return undefined
   // Keep the directory as the host reported it: it is the storage scope. Keys compare normalized forms.
   return { server: session.server.id, directory }
+}
+
+/**
+ * The directory an RPC must name for this session: the host resolves it to the session's own project, which is the
+ * scope `boardIdentity` checks. A project worktree may belong to another project record (stale, nested or sentinel),
+ * so it is only a last-resort fallback when the host reports no directory at all.
+ */
+export function sessionDirectory(session: SessionLocationFields): string | undefined {
+  return session.location?.directory || session.directory ||
+    (!sentinel(session) && (session.project?.worktree || session.listedProject?.worktree)) || undefined
 }
 
 export function normalizeDirectory(value: string) {

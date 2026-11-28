@@ -1,6 +1,6 @@
 // Board settings: columns (add, rename, reorder, delete with a target, WIP, done) and custom field definitions.
 import { For, Show, createSignal } from "solid-js"
-import { addColumn, addFieldDef, CHOICE_TYPES, deleteColumn, moveColumn, removeFieldDef, updateColumn, updateFieldDef } from "../board"
+import { CHOICE_TYPES } from "../board"
 import { type Column, type CustomFieldDef, FIELD_TYPE_LABEL, FIELD_TYPES, type FieldType } from "../model"
 import type { Controller } from "./controller"
 import { border, Field, fieldStyle, faint, font, HeaderBar, muted, Section, text } from "./theme"
@@ -22,10 +22,10 @@ function Columns(props: { c: Controller }) {
   const c = props.c
   const [name, setName] = createSignal("")
   const [position, setPosition] = createSignal("end")
-  const add = () => {
+  const add = async () => {
     const cols = c.board().columns
     const index = position() === "end" ? cols.length : cols.findIndex((col) => col.id === position()) + 1
-    if (c.commit((b) => addColumn(b, name(), index), { success: "Column added" })) setName("")
+    if (await c.commit({ kind: "addColumn", name: name(), index }, { success: "Column added" })) setName("")
   }
   return (
     <Section title="Columns">
@@ -64,14 +64,14 @@ function ColumnRow(props: { c: Controller; column: Column; index: number }) {
   const [name, setName] = createSignal(props.column.name)
   const [wip, setWip] = createSignal(props.column.wipLimit === null ? "" : String(props.column.wipLimit))
   const count = () => c.board().cards.filter((card) => card.columnId === props.column.id).length
-  const saveName = () => {
+  const saveName = async () => {
     if (name().trim() === props.column.name) return
-    if (!c.commit((b) => updateColumn(b, props.column.id, { name: name() }), { success: "Column renamed" })) setName(props.column.name)
+    if (!(await c.commit({ kind: "updateColumn", id: props.column.id, patch: { name: name() } }, { success: "Column renamed" }))) setName(props.column.name)
   }
-  const saveWip = () => {
+  const saveWip = async () => {
     const value = wip().trim() ? Number(wip()) : null
     if (value === props.column.wipLimit) return
-    if (!c.commit((b) => updateColumn(b, props.column.id, { wipLimit: value }), { success: value === null ? "WIP limit cleared" : "WIP limit set" })) {
+    if (!(await c.commit({ kind: "updateColumn", id: props.column.id, patch: { wipLimit: value } }, { success: value === null ? "WIP limit cleared" : "WIP limit set" }))) {
       setWip(props.column.wipLimit === null ? "" : String(props.column.wipLimit))
     }
   }
@@ -95,7 +95,7 @@ function ColumnRow(props: { c: Controller; column: Column; index: number }) {
       confirm: "Delete",
       danger: true,
     })
-    if (ok) c.commit((b) => deleteColumn(b, props.column.id, target!, c.env()), { undo: "Column deleted" })
+    if (ok) await c.commit({ kind: "deleteColumn", id: props.column.id, targetId: target! }, { undo: "Column deleted" })
   }
   return (
     <div style={{ display: "flex", gap: "8px", "align-items": "center", padding: "6px 0", "border-bottom": `0.5px solid ${border}`, "flex-wrap": "wrap" }}>
@@ -117,7 +117,7 @@ function ColumnRow(props: { c: Controller; column: Column; index: number }) {
       <c.ctx.ui.Switch
         label="Done"
         checked={props.column.done}
-        onChange={(v: boolean) => c.commit((b) => updateColumn(b, props.column.id, { done: v }), { quiet: true })}
+        onChange={(done: boolean) => void c.commit({ kind: "updateColumn", id: props.column.id, patch: { done } }, { quiet: true })}
       />
       <span style={{ color: faint, ...font.meta, width: "52px" }}>{count()} cards</span>
       <c.ctx.ui.IconButton
@@ -125,14 +125,14 @@ function ColumnRow(props: { c: Controller; column: Column; index: number }) {
         size="small"
         label={`Move ${props.column.name} left`}
         disabled={props.index === 0}
-        onClick={() => c.commit((b) => moveColumn(b, props.column.id, props.index - 1), { quiet: true })}
+        onClick={() => void c.commit({ kind: "moveColumn", id: props.column.id, index: props.index - 1 }, { quiet: true })}
       />
       <c.ctx.ui.IconButton
         icon="chevron-right"
         size="small"
         label={`Move ${props.column.name} right`}
         disabled={props.index === c.board().columns.length - 1}
-        onClick={() => c.commit((b) => moveColumn(b, props.column.id, props.index + 1), { quiet: true })}
+        onClick={() => void c.commit({ kind: "moveColumn", id: props.column.id, index: props.index + 1 }, { quiet: true })}
       />
       <c.ctx.ui.IconButton icon="trash" size="small" label={`Delete ${props.column.name}`} onClick={() => void remove()} />
       <Show when={name().trim() !== props.column.name}>
@@ -150,19 +150,14 @@ function Fields(props: { c: Controller }) {
   const [type, setType] = createSignal<FieldType>("text")
   const [options, setOptions] = createSignal("")
   const [formula, setFormula] = createSignal("")
-  const add = () => {
-    const ok = c.commit(
-      (b) =>
-        addFieldDef(
-          b,
-          {
+  const add = async () => {
+    const ok = await c.commit(
+          { kind: "addField", def: {
             name: name(),
             type: type(),
             ...(CHOICE_TYPES.includes(type()) ? { options: options().split(",") } : {}),
             ...(formula().trim() ? { formula: formula() } : {}),
-          },
-          c.env(),
-        ),
+          } },
       { success: "Field added" },
     )
     if (ok) {
@@ -211,13 +206,12 @@ function FieldRow(props: { c: Controller; def: CustomFieldDef }) {
   const dirty = () =>
     name().trim() !== props.def.name || options() !== (props.def.options ?? []).join(", ") || formula().trim() !== (props.def.formula ?? "")
   const save = () =>
-    c.commit(
-      (b) =>
-        updateFieldDef(b, props.def.id, {
+    void c.commit(
+        { kind: "updateField", id: props.def.id, patch: {
           name: name(),
           ...(CHOICE_TYPES.includes(props.def.type) ? { options: options().split(",") } : {}),
           formula: formula(),
-        }),
+        } },
       { success: "Field updated" },
     )
   const remove = async () => {
@@ -227,7 +221,7 @@ function FieldRow(props: { c: Controller; def: CustomFieldDef }) {
       confirm: "Remove",
       danger: true,
     })
-    if (ok) c.commit((b) => removeFieldDef(b, props.def.id), { undo: "Field removed" })
+    if (ok) await c.commit({ kind: "removeField", id: props.def.id }, { undo: "Field removed" })
   }
   return (
     <div style={{ display: "flex", gap: "8px", "align-items": "center", padding: "6px 0", "border-bottom": `0.5px solid ${border}`, "flex-wrap": "wrap" }}>

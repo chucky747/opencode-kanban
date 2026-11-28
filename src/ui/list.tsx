@@ -1,6 +1,6 @@
 // List view (Ingenium ListView): sortable table with click-to-edit title, assignee and priority.
 import { For, Show, createMemo, createSignal, type Accessor } from "solid-js"
-import { filterCards, sortCards, SORT_LABEL, updateCard, type SortKey } from "../board"
+import { filterCards, sortCards, SORT_LABEL, type SortKey } from "../board"
 import { type Card, ISSUE_TYPE_LABEL, PRIORITIES, PRIORITY_LABEL, type Priority } from "../model"
 import type { Controller } from "./controller"
 import { border, Dot, EmptyState, faint, fieldStyle, font, muted, PRIORITY_TONE, relativeTime, shortDate, text } from "./theme"
@@ -22,8 +22,7 @@ export function ListView(props: {
   const commitEdit = (card: Card, key: "title" | "assignee" | "priority", next: string) => {
     setEditing(undefined)
     if ((card as any)[key] === next) return
-    // Optimistic: the table shows the new value at once; a failure restores the stored one and reports it.
-    c.commit((b) => updateCard(b, card.id, { [key]: next } as any, c.env()), { success: "Saved" })
+    void c.commit({ kind: "update", id: card.id, patch: { [key]: next } }, { success: "Saved" })
   }
 
   const header = (key: SortKey) => (

@@ -1,0 +1,497 @@
+import { expect, test } from "bun:test"
+import { createHash } from "node:crypto"
+import { addComment, addLink, createCard, type Env } from "../board"
+import { emptyBoard } from "../model"
+import type { Conflict, PendingOp } from "./changes"
+import type { BoundSyncConfig } from "./config"
+import { acknowledgement, createGitHubTransport, encodeRemote, GitHubError, MAX_REMOTE_BYTES, publish, validateRemote,
+  type CommandRunner, type RemoteDocument, type RemoteValue } from "./github"
+import { fingerprint, projectBoard } from "./projection"
+
+const first = "a".repeat(40), second = "b".repeat(40)
+const now = "2026-11-27T10:00:00.000Z"
+const fakeToken = `ghp_${"z".repeat(36)}`, fakeBody = "PRIVATE_RESPONSE_SENTINEL"
+const config: BoundSyncConfig = {
+  version: 1, boardId: "board-fixture", repo: { id: "54321", nameWithOwner: "owner/private-board" },
+  branch: "proof/main", path: "folder/board #1.json", replica: { id: "replica-a", name: "Local" },
+  paused: false, intervalMs: 30000, mode: "join",
+}
+const { repo, boardId, path, branch } = config
+const endpoint = `repos/${repo.nameWithOwner}`
+const ref = `${endpoint}/git/ref/heads/${branch}`
+const file = (at: string) => `${endpoint}/contents/folder/board%20%231.json?ref=${at}`
+const json = (body: unknown, status = 200, headers = "", stderr = "") => ({
+  code: status === 200 ? 0 : 1, stdout: `HTTP/2.0 ${status} Status\r\n${headers}\r\n${JSON.stringify(body)}`, stderr,
+})
+const metadata = (override: Record<string, unknown> = {}) => json({
+  id: 54321, full_name: repo.nameWithOwner, private: true, visibility: "private", default_branch: "main",
+  node_id: "R_fixture", permissions: { push: true }, ...override,
+})
+const head = (sha: string) => json({ ref: `refs/heads/${branch}`, object: { type: "commit", sha } })
+const lookup = (sha: string, override: Record<string, unknown> = {}) => json({ data: { node: {
+  id: "R_fixture", nameWithOwner: repo.nameWithOwner, isPrivate: true,
+  ref: { id: "REF_fixture", name: branch, prefix: "refs/heads/", target: { oid: sha } }, ...override,
+} } })
+const success = json({ data: { createCommitOnBranch: { commit: { oid: second } } } })
+type Reply = Awaited<ReturnType<CommandRunner>>
+type Step = [endpoint: string, reply: Reply | ((argv: string[], input?: string) => Reply)]
+function script(steps: Step[], clock = () => Date.parse(now)) {
+  const calls: { argv: string[]; input?: string }[] = []
+  const failures: unknown[] = []
+  const transport = createGitHubTransport(async (argv, input) => {
+    calls.push({ argv, input })
+    try {
+      const step = steps.shift()
+      expect(step).toBeDefined()
+      expect(argv.slice(0, 4)).toEqual(["api", "--hostname", "github.com", "--include"])
+      expect(argv.at(-1)).toBe(step![0])
+      return typeof step![1] === "function" ? step![1](argv, input) : step![1]
+    } catch (error) {
+      failures.push(error) // Surface mock assertions even if transport safely redacts them.
+      throw error
+    }
+  }, clock)
+  return { transport, calls, done() { if (failures.length) throw failures[0]; expect(steps).toEqual([]) } }
+}
+function valid(text: string) {
+  const result = validateRemote(text, { boardId })
+  if ("error" in result) throw new Error(`Unexpected fixture validation error: ${result.error}`)
+  return result.value
+}
+function fixture() {
+  let seq = 0
+  const env: Env = { actor: "Seed", now: () => now, id: () => `entity-${++seq}` }
+  const a = createCard(emptyBoard(), { title: "First" }, env)
+  const b = createCard(a.board, { title: "Second" }, env)
+  const linked = addLink(b.board, a.card.id, b.card.id, "blocks", env)
+  const commented = addComment(linked, a.card.id, "Readme notes.", env)
+  const board = projectBoard(commented.board).board
+  const text = encodeRemote(boardId, board, {}, [], now)
+  const remote: RemoteValue = { value: valid(text), commit: first }
+  const op = (n: number, before: string, after: string): PendingOp => ({
+    id: `replica-a:${n}`, seq: n, createdAt: now, actor: "Local",
+    kind: "card.update", entityId: a.card.id, field: "title", before, after, updatedAt: now,
+  })
+  return { board, remote, text, op }
+}
+function readSteps(at: string, text: string): Step[] {
+  const sha = createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest("hex")
+  return [[file(at), (argv) => {
+    expect(argv).toContain("Accept: application/vnd.github.raw+json")
+    return { code: 0, stdout: `HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n${text}`, stderr: "" }
+  }], [file(at), (argv) => {
+    expect(argv).toContain("Accept: application/vnd.github.object+json")
+    return json({ path, type: "file", size: Buffer.byteLength(text), sha })
+  }]]
+}
+const redacted = (status: number, headers = "", stderr = "") =>
+  json({ message: fakeBody, credential: fakeToken }, status, headers, `\n${stderr}\n${fakeBody} ${fakeToken}`)
+async function errorCode(action: Promise<unknown>, code: GitHubError["code"], delay?: number) {
+  const error = await action.catch((e: unknown) => e)
+  expect(error).toBeInstanceOf(GitHubError)
+  expect(error).toMatchObject({ code, ...(delay !== undefined && { retryAfterMs: delay }) })
+  expect(`${String(error)} ${JSON.stringify(error)}`).not.toContain(fakeToken)
+  expect(`${String(error)} ${JSON.stringify(error)}`).not.toContain(fakeBody)
+}
+
+test("setup resolves only canonical private repos and proves absence at the exact commit", async () => {
+  const tree = "c".repeat(40), nested = "d".repeat(40)
+  const steps: Step[] = [
+    [`repos/${repo.nameWithOwner.toUpperCase()}`, metadata()],
+    [endpoint, metadata()],
+    [`${endpoint}/git/commits/${first}`, json({ sha: first, tree: { sha: tree } })],
+    [`${endpoint}/git/trees/${tree}`, json({ sha: tree, truncated: false, tree: [{ path: "folder", type: "tree", sha: nested }] })],
+    [`${endpoint}/git/trees/${nested}`, json({ sha: nested, truncated: false, tree: [] })],
+  ]
+  const ok = script(steps)
+  expect(await ok.transport.locate!(repo.nameWithOwner.toUpperCase())).toEqual({ repo, defaultBranch: "main" })
+  await ok.transport.proveAbsent!(repo, path, first)
+  ok.done()
+  for (const listing of [{ truncated: true, tree: [] }, { truncated: false, tree: [{ path: "board.json", type: "blob", sha: nested }] }]) {
+    const deny = script([
+      [endpoint, metadata()],
+      [`${endpoint}/git/commits/${first}`, json({ sha: first, tree: { sha: tree } })],
+      [`${endpoint}/git/trees/${tree}`, json({ sha: tree, ...listing })],
+    ])
+    await errorCode(deny.transport.proveAbsent!(repo, "board.json", first), "unsafe")
+    deny.done()
+  }
+})
+
+test("pins repo ID and exact head, checks raw file blob, and publishes one base64 board with conditional branch ID", async () => {
+  const { remote, op, text } = fixture()
+  const s = script([[endpoint, metadata()], [ref, head(first)], ...readSteps(first, text),
+    [endpoint, metadata()], ["graphql", (argv, input) => {
+      expect(argv).toContain("--input")
+      expect(JSON.parse(input!).variables).toEqual({ repo: "R_fixture", ref: `refs/heads/${branch}` })
+      return lookup(first)
+    }], ["graphql", (argv, input) => {
+      expect(argv).toContain("POST")
+      expect(argv.join(" ")).not.toContain("contents")
+      const request = JSON.parse(input!)
+      expect(request.query).toContain("createCommitOnBranch")
+      expect(request.variables.input).toMatchObject({
+        branch: { id: "REF_fixture" }, expectedHeadOid: first,
+        message: { headline: "Update shared Kanban board" }, fileChanges: { additions: [{ path }] },
+      })
+      const additions = request.variables.input.fileChanges.additions
+      expect(additions).toHaveLength(1)
+      const doc = valid(Buffer.from(additions[0].contents, "base64").toString())
+      expect(doc.board.cards[0]?.title).toBe("Accepted")
+      expect(doc.accepted).toEqual({ "replica-a": { ids: ["replica-a:1"] } })
+      return success
+    }]])
+  const fetched = await s.transport.read(repo, branch, path)
+  expect(fetched).toMatchObject({ text, commit: first })
+  expect(fetched.blob).toMatch(/^[a-f0-9]{40}$/)
+  const result = await publish(s.transport, config, [op(1, "First", "Accepted")], remote)
+  expect(result).toMatchObject({ applied: ["replica-a:1"], conflicts: [], head: second })
+  expect(result.nextDocument.board.cards[0]?.title).toBe("Accepted")
+  expect(s.calls).toHaveLength(7)
+  s.done()
+})
+
+test("conditional probes send If-None-Match, treat 304 as unchanged, and return the new ETag", async () => {
+  const headTag = '"head-tag"', docTag = '"doc-tag"'
+  const unchanged = script([
+    [endpoint, metadata()],
+    [ref, (argv) => {
+      expect(argv).toContain(`If-None-Match: ${headTag}`)
+      return { code: 0, stdout: `HTTP/2.0 304 Not Modified\r\nETag: ${headTag}\r\nX-Poll-Interval: 60\r\n\r\n`, stderr: "" }
+    }],
+    [endpoint, metadata()],
+    [file(first), (argv) => {
+      expect(argv).toContain(`If-None-Match: ${docTag}`)
+      return { code: 0, stdout: `HTTP/2.0 304 Not Modified\r\nETag: ${docTag}\r\n\r\n`, stderr: "" }
+    }],
+  ])
+  expect(await unchanged.transport.probeHead!(repo, branch, headTag))
+    .toEqual({ notModified: true, pollAfterMs: 60_000 })
+  expect(await unchanged.transport.probeDocument!(repo, branch, path, first, docTag))
+    .toEqual({ notModified: true, pollAfterMs: undefined })
+  unchanged.done()
+  const changed = script([
+    [endpoint, metadata()],
+    [ref, json({ ref: `refs/heads/${branch}`, object: { type: "commit", sha: first } }, 200, `ETag: "head-next"\r\n`)],
+  ])
+  expect(await changed.transport.probeHead!(repo, branch, headTag))
+    .toEqual({ notModified: false, value: { head: first }, etag: '"head-next"', pollAfterMs: undefined })
+  changed.done()
+})
+
+test("stale head before or during mutation surfaces one conflict and never retries or changes the last good snapshot", async () => {
+  const { remote, op } = fixture()
+  const pending = [op(1, "First", "No overwrite")]
+  const scenarios: Step[][] = [
+    [[endpoint, metadata()], ["graphql", lookup(second)]],
+    [[endpoint, metadata()], ["graphql", lookup(first)], ["graphql", {
+      ...json({ errors: [{ type: "STALE_DATA", message: `${fakeBody} ${fakeToken}` }] }), code: 1,
+    }]],
+  ]
+  for (const [index, scenario] of scenarios.entries()) {
+    const s = script(scenario)
+    await errorCode(publish(s.transport, config, pending, remote), "conflict")
+    expect(remote.value.board.cards[0]?.title).toBe("First")
+    expect(s.calls).toHaveLength(2 + index)
+    s.done()
+  }
+})
+
+test("accepted mutation with lost reply is detected by exact-commit read-back after restart, with no second write", async () => {
+  const { remote, op } = fixture()
+  const pending = [op(1, "First", "Accepted"), op(2, "First", "Conflict")]
+  let written = ""
+  const original = script([[endpoint, metadata()], ["graphql", lookup(first)], ["graphql", (_argv, input) => {
+    written = Buffer.from(JSON.parse(input!).variables.input.fileChanges.additions[0].contents, "base64").toString()
+    return { code: 124, stdout: fakeBody, stderr: fakeToken }
+  }]])
+  await errorCode(publish(original.transport, config, pending, remote), "timeout")
+  expect(original.calls.filter(({ input }) => input?.includes("createCommitOnBranch"))).toHaveLength(1)
+  expect(remote.value.board.cards[0]?.title).toBe("First")
+  original.done()
+  const restarted = script([[endpoint, metadata()], ...readSteps(second, written)])
+  const fetched = await restarted.transport.read(repo, branch, path, second)
+  const doc = valid(fetched.text)
+  expect(acknowledgement(doc, "replica-a", [...pending, op(3, "Accepted", "Still queued")])).toMatchObject({
+    accepted: ["replica-a:1", "replica-a:2"],
+    conflicts: [{ opId: "replica-a:2", kept: "Accepted", attempted: "Conflict" }],
+  })
+  expect(acknowledgement(doc, "replica-b", []).conflicts).toEqual([])
+  for (let replay = 0; replay < 2; replay++) {
+    expect(await publish(restarted.transport, config, [...pending, ...pending], { value: doc, commit: fetched.commit }))
+      .toEqual({ nextDocument: doc, applied: [], conflicts: [], head: second })
+  }
+  expect(restarted.calls).toHaveLength(3)
+  restarted.done()
+})
+
+test("read-only connection reports repository permissions, never attempts a write", async () => {
+  for (const [permissions, writeAccess] of [[{ admin: true }, "verified"], [{ maintain: true }, "verified"],
+    [{ push: true }, "verified"], [{ pull: true, push: false }, "unverified"], [undefined, "unverified"]] as const) {
+    const s = script([[endpoint, metadata({ permissions })], ["user", json({ login: "signed-in" })]])
+    expect(await s.transport.check(repo)).toEqual({ connected: true, private: true, account: "signed-in", writeAccess })
+    expect(s.calls.every(({ input }) => input === undefined)).toBe(true)
+    s.done()
+  }
+  const s = script([[endpoint, metadata()]])
+  expect(await s.transport.repo(repo)).toEqual({ id: "54321", private: true, defaultBranch: "main" })
+  s.done()
+})
+
+test("access loss, non-private repository, wrong numeric ID and wrong canonical name all prevent publication", async () => {
+  const { remote, op } = fixture()
+  const cases: [Reply, GitHubError["code"]][] = [
+    [redacted(401), "auth"], [redacted(403), "auth"], [redacted(404), "missing"],
+    [metadata({ private: false }), "private"], [metadata({ visibility: "internal" }), "private"],
+    [metadata({ id: 54322 }), "unsafe"], [metadata({ full_name: "another/private-board" }), "unsafe"],
+  ]
+  for (const [response, code] of cases) {
+    const s = script([[endpoint, response]])
+    await errorCode(publish(s.transport, config, [op(1, "First", "Private edit")], remote), code)
+    expect(s.calls).toHaveLength(1)
+    s.done()
+  }
+  for (const [override, code] of [[{ isPrivate: false }, "private"], [{ ref: null }, "missing"],
+    [{ nameWithOwner: "different/private-board" }, "unsafe"]] as const) {
+    const s = script([[endpoint, metadata()], ["graphql", lookup(first, override)]])
+    await errorCode(publish(s.transport, config, [op(1, "First", "Private edit")], remote), code)
+    s.done()
+  }
+})
+
+test("redirects fail closed even when gh followed them and returned normal final metadata", async () => {
+  const cases = [
+    redacted(307, "Location: https://not-github.invalid/\r\n"),
+    { ...metadata(), stderr: `* Request to https://api.github.com/${endpoint}\n< HTTP/2.0 301 Moved\n< Location: https://api.github.com/moved\n${fakeToken}` },
+    { ...metadata(), stderr: `* Request to https://not-github.invalid/${fakeBody}\n${fakeToken}` },
+  ]
+  for (const response of cases) {
+    const s = script([[endpoint, response]])
+    await errorCode(s.transport.repo(repo), "unsafe")
+    s.done()
+  }
+})
+
+test("rate limiting honors retry-after and the later reset, including gh stderr headers", async () => {
+  const reset = Date.parse(now) / 1000 + 30
+  const cases: [Reply, number][] = [
+    [redacted(429, "Retry-After: 12\r\n"), 12_000],
+    [redacted(403, "", `gh: HTTP 403\n< x-ratelimit-remaining: 0\n< X-RateLimit-Reset: ${reset}\n< Retry-After: 4`), 30_000],
+    [redacted(429, `Retry-After: ${new Date(Date.parse(now) + 40_000).toUTCString()}\r\n`), 40_000],
+    [redacted(429), 60_000],
+  ]
+  for (const [response, delay] of cases) {
+    const s = script([[endpoint, response]])
+    await errorCode(s.transport.repo(repo), "rate_limit", delay)
+    s.done()
+  }
+})
+
+test("timeouts and runner failures retain only typed, scrubbed errors", async () => {
+  const timed = script([[endpoint, { code: 124, stdout: fakeBody, stderr: fakeToken }]])
+  await errorCode(timed.transport.head(repo, branch), "timeout")
+  timed.done()
+  await errorCode(createGitHubTransport(async () => { throw new Error(`${fakeToken} ${fakeBody}`) }).repo(repo), "unknown")
+})
+
+test("only a still-accessible repository with a missing ref reports null; a missing file is not an empty board", async () => {
+  const absent = script([[endpoint, metadata()], [ref, redacted(404)], [endpoint, metadata()]])
+  expect(await absent.transport.head(repo, branch)).toBeNull()
+  absent.done()
+  const revoked = script([[endpoint, metadata()], [ref, redacted(404)], [endpoint, redacted(404)]])
+  await errorCode(revoked.transport.head(repo, branch), "missing")
+  revoked.done()
+  const missingFile = script([[endpoint, metadata()], [ref, head(first)], [file(first), redacted(404)]])
+  await errorCode(missingFile.transport.read(repo, branch, path), "missing")
+  missingFile.done()
+})
+
+test("rewritten or unprovable history is unsafe; valid extension requires old head as merge base", async () => {
+  const compare = `${endpoint}/compare/${first}...${second}?per_page=1`
+  for (const [status, sha] of [["diverged", first], ["behind", second], ["ahead", second]]) {
+    const s = script([[endpoint, metadata()], [compare, json({ status, merge_base_commit: { sha } })]])
+    await errorCode(s.transport.assertDescendant(repo, first, second), "unsafe")
+    s.done()
+  }
+  const s = script([[endpoint, metadata()], [compare, json({ status: "ahead", merge_base_commit: { sha: first } })]])
+  await s.transport.assertDescendant(repo, first, first)
+  await s.transport.assertDescendant(repo, first, second)
+  s.done()
+})
+
+test("oversize raw output or blob checksum mismatch is rejected before use", async () => {
+  const { text } = fixture()
+  const tooBig = script([[endpoint, metadata()], [file(first), { code: 0, stdout: "x".repeat(MAX_REMOTE_BYTES + 1), stderr: "" }]])
+  await errorCode(tooBig.transport.read(repo, branch, path, first), "unsafe")
+  tooBig.done()
+  const mismatch = script([[endpoint, metadata()], readSteps(first, text)[0]!,
+    [file(first), json({ path, type: "file", size: Buffer.byteLength(text), sha: second })]])
+  await errorCode(mismatch.transport.read(repo, branch, path, first), "unsafe")
+  mismatch.done()
+})
+
+test("document rejects corrupt, wrong version/ID, oversized and invalid UTF-8 without echoing payload", () => {
+  const { remote } = fixture()
+  const tests = [
+    [`{${fakeBody} ${fakeToken}`, "corrupt"], [Uint8Array.of(0xff), "corrupt"],
+    [JSON.stringify({ ...remote.value, schema: 1 }), "schema"],
+    [JSON.stringify({ ...remote.value, schema: 3 }), "schema"],
+    [JSON.stringify({ ...remote.value, boardId: "board-foreign" }), "board_id"],
+    ["é".repeat(MAX_REMOTE_BYTES / 2 + 1), "oversize"],
+  ] as const
+  for (const [input, error] of tests) expect(validateRemote(input, { boardId })).toEqual({ error })
+})
+
+test("document refuses local fields, unknown activity, nested secrets, local paths and session links", () => {
+  const { remote, op } = fixture()
+  const cases: ((d: RemoteDocument) => void)[] = [
+    (d) => Object.assign(d.board, { notifications: [{ body: fakeBody }] }),
+    (d) => Object.assign(d.board.comments[0]!, { sessionID: fakeBody }),
+    (d) => Object.assign(d.board.cards[0]!, { sessions: [{ title: fakeBody }] }),
+    (d) => { d.board.cards[0]!.description = "/home/fixture/file.txt" },
+    (d) => { d.board.cards[0]!.description = "file:///X:/private/file.txt" },
+    (d) => { d.board.cards[0]!.description = "ses_example_private" },
+    (d) => { d.board.cards[0]!.description = fakeToken },
+    (d) => { d.board.activity[0]!.payload.extra = fakeBody },
+    (d) => { d.conflicts.push({ ...makeConflict(op(1, "a", "b")), attempted: { transcript: fakeBody } }) },
+    (d) => { d.conflicts.push({ ...makeConflict(op(1, "a", "b")), kept: { note: fakeToken } }) },
+  ]
+  for (const change of cases) {
+    const doc = structuredClone(remote.value)
+    change(doc)
+    expect(validateRemote(JSON.stringify(doc), { boardId })).toEqual({ error: "unsafe" })
+  }
+  const withEmptyNotifications = structuredClone(remote.value)
+  Object.assign(withEmptyNotifications.board, { notifications: [] })
+  expect(valid(JSON.stringify(withEmptyNotifications))).toEqual(remote.value)
+})
+
+test("document fails closed on encoded paths in board text and either conflict label", () => {
+  const { remote, op } = fixture()
+  for (const text of ["https://example.invalid/?file=%2Froot%2Fprivate.txt", "%2Fhome%2Ffixture%2Fp.txt",
+    "C%3A%5CUsers%5Cfixture%5Csecret", "https://example.invalid/?file=%252Froot%252Fprivate",
+    "%25%32%46Users%2FFixture%2Fprivate.md", "%25252Fhome%25252Ffixture%25252Fprivate.md",
+    "https://example.invalid/files/%252Fhome%252Ffixture%252Fprivate.md"]) {
+    for (const field of ["description", "actor", "reason"] as const) {
+      const doc = structuredClone(remote.value)
+      if (field === "description") doc.board.cards[0]!.description = text
+      else doc.conflicts.push({ ...makeConflict(op(1, "a", "b")), [field]: text })
+      expect(validateRemote(JSON.stringify(doc), { boardId })).toEqual({ error: "unsafe" })
+    }
+  }
+})
+
+test("document rejects duplicate entities, broken links, and parent cycles", () => {
+  const { remote } = fixture()
+  const cases: ((d: RemoteDocument) => void)[] = [
+    (d) => { d.board.cards.push(d.board.cards[0]!) },
+    (d) => { d.board.links.splice(0, 1) },
+    (d) => { d.board.links[0]!.type = "relates_to" },
+    (d) => { d.board.cards[0]!.parentId = d.board.cards[1]!.id; d.board.cards[1]!.parentId = d.board.cards[0]!.id },
+    (d) => { d.board.comments[0]!.parentId = d.board.comments[0]!.id },
+  ]
+  for (const change of cases) {
+    const doc = structuredClone(remote.value)
+    change(doc)
+    expect(validateRemote(JSON.stringify(doc), { boardId })).toEqual({ error: "unsafe" })
+  }
+})
+
+test("canonical bytes, board fingerprint and receipt key order are stable without reordering columns", () => {
+  const { board } = fixture()
+  const alternate = { ...board, cards: [...board.cards].reverse(), links: [...board.links].reverse(), activity: [...board.activity].reverse() }
+  const one = { ids: ["replica-a:1"] }, two = { ids: ["replica-b:2"] }
+  const a = encodeRemote(boardId, board, { "replica-b": two, "replica-a": one }, [])
+  const b = encodeRemote(boardId, alternate, { "replica-a": one, "replica-b": two }, [])
+  expect(a).toBe(b)
+  expect(fingerprint(valid(a))).toBe(fingerprint(valid(b)))
+  expect(fingerprint(valid(a).board)).toBe(fingerprint(board))
+  expect(encodeRemote(boardId, { ...board, columns: [...board.columns].reverse() }, { "replica-a": one, "replica-b": two }, []))
+    .not.toBe(a)
+})
+
+function makeConflict(op: PendingOp): Conflict {
+  return { id: `conflict:${op.id}`, opId: op.id, entity: { kind: "card", id: op.entityId },
+    field: "title", kept: "First", attempted: "Alternate", reason: "Changed.", actor: op.actor, createdAt: op.createdAt }
+}
+
+test("publishes exact IDs for applied and conflicted ops; new conflicts survive read-back", async () => {
+  const { remote, op } = fixture()
+  const queue = Array.from({ length: 104 }, (_, i) => op(i + 1, i ? "Stale" : "First", i ? `Attempt ${i}` : "Accepted"))
+  await errorCode(publish(script([]).transport, config, queue, remote), "unsafe")
+  const older = queue.splice(0, 3).map((p) => makeConflict({ ...p, id: p.id.replace("replica-a", "replica-b") }))
+  const prior = { ...remote, value: { ...remote.value, conflicts: older } }
+  const s = script([[endpoint, metadata()], ["graphql", lookup(first)], ["graphql", success]])
+  queue[0] = op(4, "First", "Accepted")
+  const result = await publish(s.transport, config, [...queue].reverse().concat(queue[0]!), prior)
+  expect(result.nextDocument.accepted).toEqual({ "replica-a": { ids: queue.map((p) => p.id) } })
+  expect(result.nextDocument.board.cards[0]?.title).toBe("Accepted")
+  expect(result.applied).toEqual(["replica-a:4"])
+  expect(result.conflicts).toHaveLength(100)
+  expect(result.nextDocument.conflicts).toHaveLength(100)
+  expect(result.nextDocument.conflicts[0]?.opId).toBe("replica-a:5")
+  expect(result.nextDocument.conflicts.at(-1)?.opId).toBe("replica-a:104")
+  const ack = acknowledgement(result.nextDocument, "replica-a", [...queue, op(105, "", "")])
+  expect(ack.accepted).toEqual(queue.map((p) => p.id))
+  expect(ack.conflicts).toEqual(result.nextDocument.conflicts)
+  s.done()
+})
+
+test("foreign IDs, mismatched board, and unsafe outgoing documents never call GitHub", async () => {
+  const { remote, op } = fixture()
+  const s = script([])
+  for (const q of [[{ ...op(1, "First", "Other"), id: "replica-b:1" }],
+    [op(1, "First", fakeToken)], [op(1, "First", "First value"), op(1, "First", "Different value")]]) {
+    await errorCode(publish(s.transport, config, q, remote), "unsafe")
+  }
+  await errorCode(publish(s.transport, { ...config, boardId: "board-foreign" }, [op(1, "First", "Other")], remote), "unsafe")
+  await errorCode(s.transport.commit(repo, { branch, expectedHead: first, path, text: fakeBody, message: fakeToken }), "unsafe")
+  await errorCode(s.transport.commit(repo, { branch, expectedHead: first, path: ".github/workflows/run.yml",
+    text: JSON.stringify(remote.value), message: "Update board" }), "unsafe")
+  expect(s.calls).toHaveLength(0)
+  s.done()
+})
+
+test("after 501 publishes read-back keeps the other sequence-1 token pending and publishes it exactly once", async () => {
+  const { remote, op } = fixture()
+  const winner = { ...op(1, "First", "Winner"), id: "replica-a:1:winner-token" }
+  const loser = { ...op(1, "First", "Loser"), id: "replica-a:1:loser-token" }
+  let commits = 0
+  const transport = { async commit() {
+    return { head: (++commits).toString(16).padStart(40, "0") }
+  } }
+  const won = await publish(transport, config, [winner], remote)
+  let latest = won
+  for (let seq = 2; seq <= 501; seq++) {
+    latest = await publish(transport, config, [op(seq, "Winner", "Winner")], { value: latest.nextDocument, commit: latest.head })
+  }
+  expect(commits).toBe(501)
+  expect(acknowledgement(latest.nextDocument, "replica-a", [winner, loser]).accepted).toEqual([winner.id])
+  const retried = await publish(transport, config, [loser], { value: latest.nextDocument, commit: latest.head })
+  expect(retried.nextDocument.board.cards[0]?.title).toBe("Winner")
+  expect(acknowledgement(retried.nextDocument, "replica-a", [loser])).toMatchObject({
+    accepted: [loser.id], conflicts: [{ opId: loser.id, attempted: "Loser" }],
+  })
+  expect((await publish(transport, config, [loser], { value: retried.nextDocument, commit: retried.head })).head).toBe(retried.head)
+  expect(commits).toBe(502)
+})
+
+test("the 2,000th receipt is retained and the next publish refuses without compaction", async () => {
+  const { remote, op } = fixture()
+  const id = (seq: number) => `replica-a:${seq}:accepted-token`
+  const recent = { ids: Array.from({ length: 1_999 }, (_, i) => id(i + 1)) }
+  const original = { ...remote, value: { ...remote.value, accepted: { "replica-a": recent } } }
+  let commits = 0
+  const transport = { async commit() { commits++; return { head: second } } }
+  const result = await publish(transport, config, [{ ...op(2_000, "First", "Accepted"), id: id(2_000) }], original)
+  const receipt = result.nextDocument.accepted["replica-a"]!
+  expect(receipt).toEqual({ ids: [...recent.ids, id(2_000)] })
+  const old = { ...op(1, "", ""), id: id(1) }
+  const other = { ...op(3, "", ""), id: "replica-a:3:another-token" }
+  expect(acknowledgement(result.nextDocument, "replica-a", [old, other]).accepted).toEqual([old.id])
+  await errorCode(publish(transport, config, [{ ...op(2_001, "Accepted", "Pending"), id: id(2_001) }],
+    { value: result.nextDocument, commit: second }), "receipt_window_full")
+  expect(commits).toBe(1)
+  expect(validateRemote(JSON.stringify({ ...original.value, accepted: { "replica-a": { ...recent, floor: 0 } } }), { boardId }))
+    .toEqual({ error: "schema" })
+})

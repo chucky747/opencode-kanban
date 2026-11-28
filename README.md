@@ -7,9 +7,9 @@ feature-by-feature record.
 
 ## Features
 
-- **One board per project.** The board belongs to the project root of the current session, so every session
-  and worktree of a project shares it. Boards live in OpenCode's own plugin storage and sync across windows;
-  no other server or plugin is needed.
+- **One board per project.** The OpenCode server resolves the current session's project, so sessions and
+  worktrees of that project share a board on that server. The Desktop panel and agent tools use the same
+  server-side plugin storage. No other service or plugin is needed.
 - **Board, List and Timeline views.**
   - **Board:** columns with WIP counts, compact or rich cards, and swimlanes by assignee, priority, type or
     epic.
@@ -34,11 +34,18 @@ feature-by-feature record.
   mentions appear in the board's Inbox, and a system notification is sent when the configured user is named.
 - **Board settings.** Add, rename, reorder and delete columns (a deleted column's cards move to a column you
   pick), set WIP limits, mark which columns count as done, and manage the custom fields.
+- **Panel-width layout.** The header, view tabs and search/filter toolbar respond to the side panel's own
+  measured width. A narrow panel (~400px) stacks the header actions and tab toolbar so Project, Inbox, every
+  view tab and every toolbar control stay reachable; the board's status columns also stack full width instead
+  of hiding the later statuses behind a horizontal pan. A wide panel (~790px) keeps the one-row header and the
+  horizontal kanban grid, bounded to the panel width so a long card wraps instead of inflating the board. Long
+  card titles, column labels and metadata wrap instead of being clipped.
 
 ## Requirements
 
 - OpenCode Desktop with the 2.3.2 GUI plugin API.
-- No other plugin, skill or server. The server half of this plugin is optional; the board works without it.
+- The server half of this plugin must be loaded on the OpenCode server that owns the session. If it is
+  unavailable, the panel reports that instead of writing a separate local board.
 
 ## Install
 
@@ -77,6 +84,90 @@ On macOS and Linux, use `opencode service restart`. Settings → Extensions → 
 
 Keyboard on a focused card: Enter opens it, Alt+Arrow moves it, and Space selects it in bulk mode.
 
+### Agent tools
+
+| Tool | What it does |
+|---|---|
+| `kanban.list` | Lists up to 30 columns and cards per page; filter by `assignee` or `column` (name or ID). |
+| `kanban.get` | Shows a card by `cardID` with up to 12 comments, links and activity entries per page. |
+| `kanban.create` | Adds a card with `title` and optional `description`, `assignee`, `priority`, `type` and `column`. |
+| `kanban.update` | Changes a card's title, description, assignee, priority or type. |
+| `kanban.comment` | Adds a `body`; `kind: "delivery"` marks a delivery comment. |
+| `kanban.move` | Moves a card by `cardID` to a `column` (name or ID), optionally at a zero-based `index`. |
+
+These are direct tools. OpenCode displays namespaced tool IDs with underscores (for example, `kanban_list`).
+Each call uses the calling session's project and checks its own permission. The title prefix before ` | ` (or the
+full title if there is no separator) is a display name, not proof of identity. To move into Review or Done, add a
+`kind: "delivery"` comment from that exact session with a file path or URL, for example `docs/ARCHITECTURE.md`.
+Comments from another session with the same title prefix, or older comments without a session ID, do not count.
+
+### Upgrading from the window-stored board
+
+On first open, the panel uploads a populated old board if the server has no board yet. If an agent already
+created the server board, the panel adds only legacy cards whose IDs are not already present. It never
+overwrites or deletes existing cards. Both paths mark the migration complete on the server and leave the old
+window copy untouched. The server checks that the panel's selected session belongs to the destination project.
+After migration, panel and agent changes reach open panels through server events.
+See [storage and migration](docs/ARCHITECTURE.md#storage).
+
+## GitHub Sync
+
+Use the Board's compact GitHub status icon or search **GitHub Sync** in Desktop Settings. The icon is text-free: a muted GitHub mark when connected, paused or off; a spinner only while a request is really in flight; and a warning mark with a positive conflict count when someone is needed. Its tooltip and accessible name describe the state. Clicking it opens Settings → Kanban → GitHub Sync for the Board's project. Choose the exact OpenCode project and server there; the Board shortcut supplies its project directly. Only the Desktop owner can change settings for its built-in server. On another server, the page shows status without offering owner controls. The Board gear still edits columns and custom fields, and Sync now, pending counts, last-check times and cadence stay in Settings.
+
+**The project picker comes from open session tabs.** The picker is built from `ctx.sessions.list()`, so it offers only the projects of sessions that are currently open as tabs. A project that has no open session tab cannot be chosen there: open one of its sessions as a tab first, or use the Board shortcut, which supplies its own project. Sessions the host reports as pending are skipped.
+
+**A server name is not the RPC identity.** This machine's built-in server displays the name `DESKTOP-MLO1JLU`, while the id used by RPC calls is `sidecar`. A picker label or display name is never the identity used by RPC: the Settings writer and every RPC scope use the id, and the Desktop owner check rejects any other id. When you read a probe or refer to a server in settings, use the id, not the display name.
+
+Enter an existing **private** GitHub repository dedicated to board data. Use **Test connection** to see the signed-in account, branch, and whether GitHub reports write access. It does not write to either board. **Seed** publishes the local board's shared fields to a branch without a board document; **Join** downloads an existing shared board. Both show the target and counts, save a local backup and ask for confirmation. Both act on the project selected above, so keep one of that project's session tabs open while you choose it, seed or join. Sign in through the server's GitHub credential helper, not through Kanban. Do not make a populated repository public: task text stays in GitHub's commit history.
+
+New connections default to a 1-minute idle cadence. The presets 15 seconds, 30 seconds, 1 minute, 2 minutes and 5 minutes are minimum idle spacing; GitHub's `x-poll-interval` or error backoff can make the next check later, never earlier. **Pause** and **Disconnect** keep the local copy, pending changes and backups; an update already submitted may still land. Reconnect to the same target to resume its queue. A different target is refused while the prior connection's history is retained; there is no in-app move-to-another-repository flow.
+
+**No relay or webhook.** GitHub cannot push a change to this computer, and Kanban runs no relay server. Each computer watches with a cheap conditional check of the branch head and board document (`If-None-Match`); a `304 Not Modified` means nothing is read, decoded or written. This is not an instant push: a peer's change appears at the next conditional check. The Board therefore shows only connected, syncing or attention, not a live notification feed.
+
+**Verified.** A real private-GitHub round trip has been verified on `jtmb/kanban-board-sync`: seed, both-way sync, conflict recovery, and a restart that published an unconfirmed edit exactly once. The automated suite and its counts are in [docs/TESTING.md](docs/TESTING.md).
+
+### Joining from another computer
+
+One person publishes the board. Everyone else joins that copy. There is no relay server: each computer signs in
+to GitHub itself and talks to GitHub directly.
+
+1. **Install the same build.** Get the same plugin build through the channel the owner used. Every computer needs a
+   build that understands the same shared file.
+2. **Use your own GitHub account.** Sign in as yourself, then accept the repository access the owner grants. Never
+   use the owner's sign-in and never share a token.
+3. **Open the project and the Board.** The Kanban server half must be loaded on the server that owns the project.
+   Open one of the project's sessions as a tab: the GitHub Sync picker lists only the projects of sessions that are
+   open as tabs.
+4. **Open Settings → Kanban → GitHub Sync.** Choose that project — it appears in the picker only while its session
+   tab is open — then run **Test connection**. It names the account and branch and says whether GitHub reports
+   write access. It writes nothing.
+5. **Make a backup, then choose Join.** Join reads the shared board and keeps a local backup first. Do not choose
+   **Seed**, and never upload your old board.
+6. **Check the result.** The card, comment and column counts should match the owner's. The Board status icon
+   should be the muted GitHub mark; hover it, or read its accessible name, for **Connected**. A warning mark
+   means attention is needed, and a spinner means a check is running. If Settings says **Paused**, choose Resume.
+7. **Keep working.** Each computer's conditional check sends its own changes and picks up the others'. A peer's
+   change appears at the next check, not instantly.
+
+**Shared:** cards and their fields, columns and their order, comments, card links and activity.
+**Stays on that computer:** preferences, Inbox read markers, linked sessions and chats, the server's identity
+file, settings, backups and logs.
+
+**Safety.** The repository must stay private: task and comment text live in its commit history, so making it public
+exposes all of it. Deleting a card does not erase its commit history. Do not copy `identity-*.json` between active
+servers: each server needs its own copy ID, or the two copies cannot tell their edits apart. Keep each server's
+Kanban data folder separate; when you copy only the board store, sync uses the destination server's identity and
+keeps the edits waiting to be sent. The shared document uses schema 2; an older document stops sync instead of
+treating old sequence counters as proof that edits arrived.
+
+**Restore a local backup.** Setup names the file it wrote, under `backups/` in the Kanban data folder (see
+[server sync lifecycle](docs/ARCHITECTURE.md#server-sync-lifecycle)). That file is your exact earlier board. Kanban
+never replaces a board that already has cards, so import the backup into an empty project, or reconnect to the same
+shared board. A restore never rewrites GitHub.
+
+**Disconnect.** Settings → Kanban → GitHub Sync → **Disconnect**. Sync stops, the board, pending changes and backups
+stay on that computer, and GitHub history is untouched. Reconnect to the same repository to resume.
+
 ## Build
 
 Bun is not assumed to be installed; `npx --yes bun` runs it without a global install.
@@ -97,6 +188,13 @@ npx --yes bun run build      # writes dist/gui-experimental.cjs (committed)
 - **WIP limits are advisory.** As in Ingenium, they warn but never block a move.
 - **Alt+Arrow and host shortcuts.** The app also binds Alt+Arrow. If it takes the key first, use the card menu's
   "Move to", "Move up" and "Move down".
+- **A non-owner or isolated Desktop profile is read-only with a named reason.** The settings page asks Desktop's
+  main process through `opencode-kanban.settings` `access` and receives a record instead of a thrown error: either
+  `owner`, or a reason code and the failing check (`no-endpoint`, `not-same-machine`, `session-refused`,
+  `project-mismatch`, ...) with the compared values. It says whether this profile is not the owner or the host refused
+  the call, states that the board, sync status and conflict review still work, hides the owner controls and offers
+  **Check again**. The record never contains a header, password or token. A normal owner profile is unchanged.
+  See [server sync lifecycle](docs/ARCHITECTURE.md#server-sync-lifecycle).
 - **Not ported.** Ingenium's capture-from-mail/chat/docs, tenancy, task reservations and the Veyra jobs API have no
   OpenCode equivalent (see [docs/PARITY.md](docs/PARITY.md)).
 
@@ -108,6 +206,6 @@ MIT
 With Swarm active, **Project** switches between boards grouped by server, and
 **All boards** shows the projects and the latest counts saved by this manager.
 **Start session** can target a project on another connected node. The card
-links to that chat and shows its live status. Boards still live on the
-manager, not on the remote server. Without Swarm, the normal per-project
-board works without these controls.
+links to that chat and shows its live status. To open another project's board,
+that project needs an existing session and its server needs the Kanban plugin.
+Without Swarm, the normal per-project board works without these controls.
