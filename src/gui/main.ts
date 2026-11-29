@@ -42,6 +42,22 @@ function errorName(error: unknown) {
   return typeof name === "string" && name ? name : "an error"
 }
 
+type SessionAnswer = { id?: unknown; projectID?: unknown; location?: { directory?: unknown } }
+
+/**
+ * The host's session route answers with the envelope `{ data: <session> }`: the app's own client calls
+ * `GET /api/session/:id` and reads `value.data` (`@opencode/client` `session.get`). Reading the envelope's
+ * `data` is the contract; a bare session object is accepted too, with the same identity comparisons, for a
+ * host that answers without the envelope.
+ */
+function sessionAnswer(value: unknown): SessionAnswer | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  if (!("data" in value)) return value as SessionAnswer
+  const data = (value as { data?: unknown }).data
+  if (!data || typeof data !== "object" || Array.isArray(data)) return undefined
+  return data as SessionAnswer
+}
+
 /**
  * The one ownership check for writes. Each failure names the check and the values compared, so the page can say
  * whether this profile is not the owner or the host refused the call. Headers, passwords and tokens are never read
@@ -66,13 +82,20 @@ export async function inspectAccess(scope: Scope, signal: AbortSignal, endpoints
     return denied("session-unreachable", "fetch", `${errorName(error)} from ${hostOf(endpoint.url)}`)
   }
   if (!response.ok) return denied("session-refused", "response", `HTTP ${response.status} from ${hostOf(endpoint.url)}`)
-  let session: { id?: unknown; projectID?: unknown; location?: { directory?: unknown } }
+  let body: unknown
   try {
-    session = await response.json() as typeof session
+    body = await response.json() as unknown
   } catch {
     return denied("session-unreachable", "response", `an unreadable body from ${hostOf(endpoint.url)}`)
   }
-  if (session?.id !== scope.sessionID) return denied("session-mismatch", "session.id", `expected ${text(scope.sessionID)}; got ${text(session?.id)}`)
+  const session = sessionAnswer(body)
+  if (!session) return denied("session-unidentified", "session", "the host's answer was not a session")
+  // Absence of an id is not evidence of the same chat: a proxy or stub answers any path, so writes stay
+  // disabled. A different id is a genuine mismatch; both are refused, for different stated reasons.
+  if (typeof session.id !== "string" || !session.id) {
+    return denied("session-unidentified", "session.id", "the host returned no session id")
+  }
+  if (session.id !== scope.sessionID) return denied("session-mismatch", "session.id", `expected ${text(scope.sessionID)}; got ${text(session.id)}`)
   if (typeof session.projectID !== "string" || !session.projectID) {
     return denied("project-mismatch", "session.projectID", "the session reported no project id")
   }

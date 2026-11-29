@@ -17,6 +17,7 @@ export const ACCESS_CODES = [
   "session-refused",
   "session-unreachable",
   "session-mismatch",
+  "session-unidentified",
   "project-mismatch",
   "host-unavailable",
 ] as const
@@ -62,6 +63,8 @@ export function accessReason(code: AccessCode): string {
       return `${REFUSED} Desktop could not ask its own server about this chat, so writes are disabled rather than failing later. ${STILL}`
     case "session-mismatch":
       return `${REFUSED} Desktop's server returned a different chat for this session. ${STILL}`
+    case "session-unidentified":
+      return `${REFUSED} Desktop's server answered for this chat but did not say which chat it is, so writes are disabled rather than failing later. ${STILL}`
     case "project-mismatch":
       return `${PROFILE} this chat belongs to a different project than the selected board. ${STILL}`
     case "host-unavailable":

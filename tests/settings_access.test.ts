@@ -83,3 +83,43 @@ test("the read-only access method returns the record while a write still names t
   await expect(writer.read(scope, caller)).rejects.toThrow("cannot change this project's sync settings")
   expect(JSON.stringify(record)).not.toMatch(/authorization|Z2hwX3N5bnRoZXRpY2NyZWRlbnRpYWw|Bearer|ghp_/i)
 })
+
+// The host's own client reads `value.data` from `GET /api/session/:id`, so the wire body is `{ data: <session> }`.
+// The three cases are pinned separately: same chat passes, a different chat is refused, and an answer that cannot
+// name the chat is refused for its own stated reason (never silently allowed).
+const envelope = (value: unknown) => ({ data: value })
+
+test("the host's { data } envelope for this chat grants ownership", async () => {
+  const owner = await withFetch(async () => answer(envelope(session())), () => inspectAccess(scope, signal(), endpoints()))
+  expect(owner).toMatchObject({ owner: true, code: "owner", failed: "none" })
+  expect(owner.detail).toContain("127.0.0.1:4096")
+})
+
+test("a different chat is still refused when the host names its own id", async () => {
+  for (const body of [envelope(session({ id: "ses_other" })), session({ id: "ses_other" })]) {
+    const mismatch = await withFetch(async () => answer(body), () => inspectAccess(scope, signal(), endpoints()))
+    expect(mismatch).toMatchObject({ owner: false, code: "session-mismatch", failed: "session.id" })
+    expect(mismatch.detail).toContain("ses_fixture")
+    expect(mismatch.detail).toContain("ses_other")
+    expect(mismatch.reason).toContain("returned a different chat")
+  }
+})
+
+test("a host that answers without an id is refused as unidentified, never allowed", async () => {
+  const noId = await withFetch(async () => answer(envelope({ projectID: "project-1", location: { directory: "C:/work/proj" } })),
+    () => inspectAccess(scope, signal(), endpoints()))
+  expect(noId).toMatchObject({ owner: false, code: "session-unidentified", failed: "session.id" })
+  expect(noId.reason).toContain("did not say which chat")
+  expect(noId.detail).toBe("the host returned no session id")
+
+  const notASession = await withFetch(async () => answer(envelope(null)), () => inspectAccess(scope, signal(), endpoints()))
+  expect(notASession).toMatchObject({ owner: false, code: "session-unidentified", failed: "session" })
+
+  const plainText = await withFetch(async () => answer("not a session"), () => inspectAccess(scope, signal(), endpoints()))
+  expect(plainText).toMatchObject({ owner: false, code: "session-unidentified", failed: "session" })
+
+  for (const record of [noId, notASession, plainText]) {
+    expect(record.owner).toBe(false)
+    expect(JSON.stringify(record)).not.toMatch(/authorization|Z2hwX3N5bnRoZXRpY2NyZWRlbnRpYWw|Bearer|ghp_|github_pat_/i)
+  }
+})
