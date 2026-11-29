@@ -1,5 +1,36 @@
 # Handoff
 
+## 2026-11-29: ownership check read the session id off the wrong level
+
+The main-process owner check took `id` from the top level of `GET /api/session/<id>`, but the host returns
+`{ data: <session> }` — the shape its own generated client reads. It therefore compared `undefined` with the chat id
+and refused the **owning** chat as a different one, which made the GitHub Sync pane read-only and removed Seed, Join,
+Test connection, interval and pause.
+
+- **Fix, committed `182c94c`.** `src/gui/main.ts` and `src/gui/access.ts` unwrap the envelope and still accept a bare
+  session object. Three cases are pinned: same chat → `owner`; different chat → `session-mismatch` with both ids; host
+  cannot name the chat → the new `session-unidentified`.
+- **It fails closed.** An absent id never authorises a write, because the route is addressed by id and
+  project/directory cannot distinguish a foreign chat. A mutation that disables the comparison fails two tests.
+- **Evidence.** `bun test`: 289 pass / 0 fail / 1,948 assertions / 23 files. Natively in a private 2.4.2 profile,
+  `Test connection` reported a private repository and verified write access, and **Seed through the dialog** moved the
+  remote to commit `63155dd7` with `board.json` `15519086…` at 473 bytes; the earlier field-level round trip was
+  `0816c669` → `ee10b526` and a join pulled with commits still 3.
+- **Pinned revision.** `4bbaa2f` with tree digest
+  `2da28fc3119c6733a74bbdf40e5f8dd66686fce779030cbf7acc3fe92a6bfbe0` over 123 tracked files and bundle sha256
+  `c454b2b99565fa8d3abfa4455152d359e1f6fdea4a62050f85563bab1588ede8` at 181,627 bytes. `4bbaa2f` is the
+  three-package revision pin; `182c94c` is the ownership fix contained inside it, not an alternative to it.
+
+**Open.** The settings row renders only after a remount; a live id-mismatch cannot be produced from the UI (the page
+names one chat and the host echoes the path id), so that branch rests on the unit test and the mutation check. The
+fixture repository `jtmb/kanban-roundtrip-g4s-20261129-024604` still exists because deletion demands GitHub sudo
+re-authentication, and `gh`'s token was deliberately not widened.
+
+**Next:** Build re-runs `bun test` (289 pass / 0 fail / 1,948 assertions) and the packaged-Desktop check on the
+pinned revision `4bbaa2f`, then decides the fixture repository's fate. It can only be deleted with GitHub sudo
+re-authentication, and `gh`'s token must not be widened. No commit, service restart or permission change happened in
+this workstream.
+
 ## 2026-11-28: settings ownership denials are named, recorded and read-only by design
 
 The main-process owner gate no longer rejects with a bare error. `opencode-kanban.settings` has a read-only `access`
@@ -432,7 +463,11 @@ veyra-core `docs/planning/`.
 
 These decisions are recorded in this component's memory (`MEMORY.md`).
 
-## Next
+## Next (superseded 2026-11-29)
+
+**Superseded 2026-11-29:** the current next action is in the 2026-11-29 section at the top of this file — re-run
+`bun test` (289) and the packaged-Desktop check on pinned revision `4bbaa2f`, then decide the fixture repository's
+fate. The two notes below were written on 2026-11-22 and are kept as history, not as the next step.
 
 - Watch whether the host ever reserves Alt+Arrow ahead of the focused card. The card menu is the documented
   fallback.
