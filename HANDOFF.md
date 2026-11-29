@@ -1,5 +1,36 @@
 # Handoff
 
+## 2026-11-29: the worker and binding now sync through the multi-project layout
+
+`7eb064a` wired the layout into the code that actually syncs: the worker, the binding flow, the server entry points
+and the RPC surface. Every read and every write for a wired project now resolves its `boards/<slug>.json` through
+`boards/index.json` at an exact head, and a write commits the index and the board file together. Nothing was pushed,
+and no live GitHub call or credential was used.
+
+- **Files.** `src/sync/layout-remote.ts` presents one project's layout file as the wire document the sync code
+  already understands and turns every write into the atomic layout commit; its `layoutStatus()` is the read-only
+  report. `src/sync/worker.ts` builds its remote from `layoutTransport`, `src/sync/bind.ts` seeds through it,
+  `src/sync/server.ts` registers, renames, archives, migrates and reports through `boardLibrary`, and `src/rpc.ts`
+  exposes the read-only `syncLayout` view.
+- **The old single-file publish is unreachable, and asserted.** A commit reaching the wired transport without the
+  layout's file list throws `the old single-file publish reached the wired transport`, so a regression fails a test
+  instead of quietly writing `board.json` again; the same round trip asserts the old path is never created.
+- **State.** `bun run verify` exit 0 in `plugins/kanban`: `bun test` 310 pass / 0 fail / 2,144 assertions / 25 files
+  (was 302 / 2,078 / 24), build and typecheck clean, design check 0 problems. At the repository root
+  `node scripts/check-docs-links.mjs` exits 0.
+- **Docs.** `docs/ARCHITECTURE.md` now describes the shipped wiring and the asserted-unreachable single-file route;
+  `docs/TESTING.md` covers `tests/layout_wiring.test.ts` and carries the current counts.
+- **Known limitation (real, users will hit it).** Joining an existing project from a second machine resolves by the
+  configured board ID. A fresh draft preview has no ID yet, so it cannot choose among several registered projects in
+  the repository: it looks for its own newly generated ID, finds no entry, and reports no remote board. Seed on the
+  first machine, reconnecting a saved connection, the explicit migration, and settings that already carry a
+  registered board ID all work. Choosing a project from `boards/index.json` during preview is a UI decision that has
+  not been made.
+
+**Next:** Build reviews the wiring and decides the preview project-picker question above; the private-repository
+round trip is still unverified for the new layout because no live call was made. Evidence:
+[ws-kanban-multi-project-sync-20261129](docs/planning/operations/ws-kanban-multi-project-sync-20261129.md).
+
 ## 2026-11-29: multi-project sync layout — one repo, one file per project
 
 The shared-board design changed from one `board.json` per branch to one repository with `boards/index.json` and
@@ -19,12 +50,13 @@ The shared-board design changed from one `board.json` per branch to one reposito
   the guide named the package manager as though it were always installed. That file is untracked and belongs to the
   concurrent plugin README/setup workstream, which owns it. The workstream fixed it to probe the runtime with
   `npx --yes bun` and keep Bun optional; the check now exits 0. No finding named a file changed here.
-- **Open.** The worker and bind flow still publish the single-file document; switching them to `BoardFile` and index
-  registration is the next card. No live GitHub call or credential was used, so the private-repository round trip is
-  unverified for the new layout.
+- **Open.** The worker and bind flow were switched to the layout in this same commit — see the wiring entry above for
+  the shipped path, the test that asserts the single-file route unreachable, and the preview limitation. No live
+  GitHub call or credential was used, so the private-repository round trip is unverified for the new layout.
 
-**Next:** Build decides whether to fix `setup.md` (owner: the README/setup agent) and schedules the worker wiring for
-`boardLibrary`. Evidence: [ws-kanban-multi-project-sync-20261129](docs/planning/operations/ws-kanban-multi-project-sync-20261129.md).
+**Next:** Build decides whether to fix `setup.md` (owner: the README/setup agent). The worker wiring for
+`boardLibrary` landed; the wiring entry above carries its state and its open question. Evidence:
+[ws-kanban-multi-project-sync-20261129](docs/planning/operations/ws-kanban-multi-project-sync-20261129.md).
 
 ## 2026-11-29: ownership check read the session id off the wrong level
 

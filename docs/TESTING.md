@@ -26,6 +26,7 @@ node scripts/design-check.mjs      # token / icon / pointer / uppercase / portab
 | `src/sync.test.ts` | Cross-window sync: delivery to other windows, key and own-echo filtering, unsubscribe, a missing channel |
 | `src/sync/*.test.ts` | Shared-board storage, fresh replica IDs, unsent-only Undo, atomic column order, path screening, and scripted GitHub transport faults without a live repository |
 | `src/sync/github.test.ts`, `tests/multi_project_layout.test.ts` | One atomic commit with several file additions, slug allocation and collision suffixes, index consistency, a three-project round trip, rename and explicit slug migration, version/head conflict refusal, and old-layout detection plus explicit migration |
+| `tests/layout_wiring.test.ts` | The wired path end to end through the real server entry points: register, preview, bind, publish, rename and archive round trip; a stale head is refused and the peer's board survives; a version conflict refuses with every write carrying the head it read; a non-default branch is refused; a legacy board is reported and only migrated explicitly. Also asserts the old single-file publish is unreachable |
 | `src/ui/responsive.test.ts` | Panel-width breakpoints for ~400px (stacked) and ~790px (wide) containers, the 560px board-stack boundary, the 1008px/four-column wide-board minimum, and invalid/unmeasured widths |
 | `tests/gui_smoke.test.mjs` | Headless smoke of the **built** bundle in happy-dom with a stub host and in-memory RPC. It checks registration, core board edits and navigation, session linking, one-time migration, live updates and the missing-server state, plus resizing the same mounted panel from 400px to 790px and back: header actions, every view tab, search/filter/group controls and a multi-digit Inbox label stay reachable, and a long card title stays wrapped in the shared header. It also resizes 320 -> 500 -> 790 -> 1200px: the board stacks full-width columns below 560px, keeps all four statuses and swimlane groups reachable, wraps long column and card labels, restores the horizontal `repeat(4, minmax(240px, 1fr))` grid, and keeps the wide list at `width: 100%` with a `1008px` minimum so the long card cannot inflate it |
 
@@ -38,9 +39,9 @@ styles and reachable labels, not measured rectangles. Real geometry at the teste
 (step 4 below) because the global browser rule forbids launching Chrome, Edge or another user browser for a
 headless measurement.
 
-**Current verified state (2026-11-28, after the duplicate-id pass):** the component suite is 282 pass / 0 fail with
-1,890 assertions, the built-GUI smoke file has 26 passing tests (`node --test tests/gui_smoke.test.mjs`), and
-`node scripts/design-check.mjs` reports 0 problems.
+**Current verified state (2026-11-29, after the multi-project layout wiring pass):** `bun test` is 310 pass / 0 fail
+with 2,144 assertions across 25 files, which includes the built-GUI smoke file (28 tests on its own:
+`node --test tests/gui_smoke.test.mjs`), and `node scripts/design-check.mjs` reports 0 problems.
 
 ## Multi-project layout
 
@@ -61,6 +62,22 @@ same contract as the GitHub transport: `head`/`read` at an exact commit, and a `
 `src/sync/github.test.ts` adds one transport test: a two-file commit sends both additions in one
 `createCommitOnBranch` mutation, and duplicate paths, an unsafe path, non-JSON contents or an empty set are refused
 before any request.
+
+### Wired sync through the layout
+
+`tests/layout_wiring.test.ts` (5 tests) drives the code that actually syncs, not the library directly:
+`setupProjectSync` is started on a temporary settings file with an injected clock, the real `bindingActions` Seed and
+Join, and an in-memory repository that enforces the same contract as GitHub — one immutable tree per head and a
+compare-and-set `commit`. No network, credential or real repository is used.
+
+| Check | What it pins |
+|---|---|
+| server round trip | register creates `boards/index.json` plus `boards/wired-project.json` in one commit; preview, bind and a local edit publish the card into the board file; rename moves index and document together and keeps the slug; delete archives and leaves the original file in place; a stray `boards/*.json` is reported, not adopted |
+| single-file route | the wired transport throws `the old single-file publish reached the wired transport` if a commit arrives without the layout's file list, and the round trip asserts `board.json` was never created |
+| stale head | a peer commit between our read and our write is refused; the worker re-reads and re-applies its own queued change, so both cards survive instead of one being lost |
+| version conflict | a stale document version reports `version_conflict` with nothing written, and a stale `expectedHead` reaches the transport as a `conflict` |
+| non-default branch | a connection pointed at a feature branch is refused by `layoutTransport` and writes nothing |
+| explicit migration | a wired worker reports `legacy_layout`, refuses to register over it, and `migrateLegacy` copies the board once, leaving the old file untouched; a second call writes nothing |
 
 ## Duplicate project ids for one directory
 

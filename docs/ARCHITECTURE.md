@@ -318,8 +318,24 @@ The shared repository holds every project on one branch instead of one `board.js
 `src/sync/layout.ts` holds the pure slug/index rules. `src/sync/library.ts` holds the codec and the repository
 operations (`create`, `read`, `publish`, `rename`, `migrateSlug`, `archive`, `migrateLegacy`, `verify`). A caller that
 supplies the repository's default branch is refused if it names any other branch. `GitHubTransport.commit` accepts up
-to 64 file additions in one atomic commit. The worker and binding flow still publish the single-file document until
-they are switched to the library; nothing in an unconnected board changes.
+to 64 file additions in one atomic commit.
+
+`src/sync/layout-remote.ts` is the adapter that connects them to the code that actually syncs.
+`layoutTransport()` presents one project's `boards/<slug>.json` as the same wire document the worker and binding
+already understand and turns every write into the atomic index-plus-file commit; its `layoutStatus()` is the
+read-only report behind the layout view. The wired path is shipped, not pending: `worker.ts` builds its remote from
+`layoutTransport` and every read and write below that point resolves the project's file through `boards/index.json`
+at the exact head; `bind.ts` seeds through it (a Seed is the one write allowed to register a project); `server.ts`
+registers, renames, archives, migrates and reports through `boardLibrary`; `rpc.ts` exposes the read-only `syncLayout`
+view. A project's board ID is the identity throughout — it is the index entry's `id` and the wire document's
+`boardId`, so a read cannot land on another project's file.
+
+The single-file route is not merely unused: it is asserted unreachable. `tests/layout_wiring.test.ts` wires a
+server-entry-point round trip to a repository whose `commit` throws
+`the old single-file publish reached the wired transport` when a commit arrives with the old `path`/`text` shape
+instead of the layout's file list. A regression that sends the worker or binding back to `board.json` therefore fails
+a test rather than quietly writing the old document, and the same round trip asserts that `board.json` is never
+created. Only an explicit `migrateLegacy` reads the old file, and it leaves it in place.
 
 ### Agent lookup storage parity
 
