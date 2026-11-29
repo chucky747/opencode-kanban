@@ -1,8 +1,8 @@
 // Static checks for the design rules (skills/opencode-visual-design-concepts) and portability rules.
 // Usage: node scripts/design-check.mjs   (from plugins/kanban). Exit 1 on any violation.
-import { readdirSync, readFileSync, statSync } from "node:fs"
-import { dirname, join, relative } from "node:path"
-import { fileURLToPath } from "node:url"
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
+import { basename, dirname, join, relative, resolve } from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..")
 const walk = (dir) =>
@@ -55,6 +55,19 @@ for (const file of shipped) {
     if (/\bpython3\b/.test(line)) report(file, index + 1, "assumed-interpreter", line.slice(0, 160))
     if (/\bbun\b/.test(line) && !allowedBun.test(line) && !file.endsWith(".cjs")) report(file, index + 1, "assumed-bun", line.slice(0, 160))
   })
+}
+
+// Optional shared gate for the shipped README.md and setup.md (plugins/scripts).
+// A standalone component checkout does not have it; a missing sibling disables
+// only this extra integration, never the component's own checks.
+const sharedGate = join(root, "..", "scripts", "check-plugin-portability.mjs")
+if (existsSync(sharedGate)) {
+  const { checkPlugins, formatReport } = await import(pathToFileURL(sharedGate).href)
+  const report = checkPlugins({ root: resolve(root, ".."), only: [basename(root)] })
+  if (report.findings.length) {
+    console.log(formatReport(report).trimEnd())
+    process.exit(1)
+  }
 }
 
 const icons = new Set()
