@@ -69,6 +69,7 @@ function ProjectSettings(props: { ctx: Context; target: SettingsTarget; user: st
   const owner = () => access()?.owner === true
   const [repo, setRepo] = createSignal("")
   const [branch, setBranch] = createSignal("")
+  const [chosen, setChosen] = createSignal<string>()
   const [preview, setPreview] = createSignal<Preview>()
   const [message, setMessage] = createSignal<string>()
   const [busy, setBusy] = createSignal(false)
@@ -136,7 +137,7 @@ function ProjectSettings(props: { ctx: Context; target: SettingsTarget; user: st
     if (!config()) {
       const repository = repo().trim().replace(/^https:\/\/github\.com\//i, "").replace(/\/$/, "")
       if (repository.length > 512 || !repoName.test(repository)) throw new Error("Enter owner/name or a GitHub repository URL without credentials.")
-      draft = { repository, branch: branch().trim() }
+      draft = { repository, branch: branch().trim(), ...(chosen() ? { boardId: chosen()! } : {}) }
       if (draft.branch.length > 512 || /[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|\.$/.test(draft.branch)) throw new Error("Enter a valid Git branch.")
       try { cleanValue(draft) } catch { throw new Error("Do not enter credentials in Kanban settings.") }
     }
@@ -194,7 +195,7 @@ function ProjectSettings(props: { ctx: Context; target: SettingsTarget; user: st
     await readInfo()
   })
   const when = (time: number | null | undefined) => time == null ? "—" : new Date(time).toLocaleString()
-  const edit = (setter: (value: string) => void) => (value: string) => { setter(value); setPreview(undefined) }
+  const edit = (setter: (value: string) => void) => (value: string) => { setter(value); setPreview(undefined); setChosen(undefined) }
   const button = (title: string, action: () => void, disabled = false) =>
     <ctx.ui.Button variant="ghost" busy={busy()} disabled={busy() || disabled} onClick={action}>{title}</ctx.ui.Button>
   return <>
@@ -230,12 +231,30 @@ function ProjectSettings(props: { ctx: Context; target: SettingsTarget; user: st
       </ctx.ui.SettingsRow>
     </ctx.ui.SettingsSection>
     <ctx.ui.SettingsSection title="Connect">
+      <Show when={owner() && !bound() && preview()?.selection}>
+        {(selection) => <ctx.ui.SettingsRow id="kanban-sync-project-choice" title="Shared project"
+          description={selection().required ? "Choose which registered project to join." : selection().reason}>
+          <Show when={selection().projects.length} fallback={selection().reason}>
+            <ctx.ui.Select label="Shared project" value={chosen()} placeholder="Choose a registered project"
+              disabled={busy()}
+              options={selection().projects.map((project) => ({
+                value: project.id,
+                label: `${project.name} — ${project.file}` +
+                  (project.updatedAt ? ` — updated ${new Date(project.updatedAt).toLocaleString()}` : ""),
+              }))}
+              onChange={(value) => run(async () => { setChosen(value); setPreview(undefined); await test() })} />
+          </Show>
+        </ctx.ui.SettingsRow>}
+      </Show>
       <ctx.ui.SettingsRow id="kanban-sync-connect" title="Board connection"
         description={preview() ? describe(preview()!) : "Test the target first. Setup keeps a local backup and asks for confirmation."}>
         <Show when={owner()}>
           <Show when={!bound() && preview()}>
-            {(plan) => button(plan().reconnect ? "Reconnect" : plan().remotePresent ? "Join" : "Seed",
-              () => void connect(plan().remotePresent ? "join" : "seed"), !!plan().quarantine)}
+            {(plan) => <Show when={!plan().selection?.required || plan().remotePresent}
+              fallback={<span>{plan().selection?.reason}</span>}>
+              {button(plan().reconnect ? "Reconnect" : plan().remotePresent ? "Join" : "Seed",
+                () => void connect(plan().remotePresent ? "join" : "seed"), !!plan().quarantine)}
+            </Show>}
           </Show>
           <Show when={config()}>{button(config() && !bound() && !preview() ? "Remove setup entry" : "Disconnect", () => void disconnect())}</Show>
         </Show>

@@ -650,7 +650,7 @@ test("the layout verify surface reports the registered project and its file", as
   expect(result.layout).toMatchObject({ branch: "main", index: { present: true, projects: 1, archived: 0 },
     registered: true, file: "boards/fixture-board.json", legacy: false, problems: [], unregistered: null })
   expect(result.layout.projects).toEqual([{ id: config.boardId, name: "Fixture board",
-    file: "boards/fixture-board.json", present: true }])
+    file: "boards/fixture-board.json", present: true, updatedAt: "1970-01-01T00:00:00.000Z" }])
 }))
 
 test("a fresh settings entry never auto-joins; only the selected project's bind RPC joins it", async () => withServer(async (s) => {

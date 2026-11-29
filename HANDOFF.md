@@ -1,5 +1,49 @@
 # Handoff
 
+## 2026-11-29: a second machine can choose which registered project to join
+
+A fresh draft preview with no configured board ID used to look for its own newly generated ID, find no entry, and
+report no remote board — so the normal path was Seed, which registered a second entry for a project the repository
+already holds. Preview now presents the registered projects and lets the caller pick one; a Seed with no binding is
+refused while the index lists a project.
+
+- **Behaviour.** With no local binding, preview reads `boards/index.json` and returns
+  `selection: { required, reason, projects: [{ id, name, file, present, updatedAt }] }`. `required: true` when
+  projects are registered; the Settings page shows a **Shared project** picker and hides Seed until one is chosen.
+  Choosing re-runs preview with `draft.boardId`, so the saved config carries the chosen board ID and the Join binds
+  to that project's board. `bind` refuses a Seed with no local binding while the index lists projects, naming them.
+  A configured board ID is unchanged: no selection, no extra reads, and the same silent Join. An absent or empty
+  index still Seeds and preview states why in `selection.reason`; a corrupt index refuses in both preview and bind
+  instead of being treated as empty. Adding a genuinely new project to a populated repository stays the explicit
+  `register` entry point.
+- **Files.** `src/sync/layout-remote.ts` (`catalog()` with `absent | empty | listed | legacy | unreadable`, and
+  `updatedAt` on the layout project status), `src/sync/library.ts` (`verify()` reports each file's `updatedAt`),
+  `src/sync/bind.ts` (draft `boardId`, the selection result, the Seed guard), `src/sync/schemas.ts` and `src/rpc.ts`
+  (`selection` in the preview schema, `updatedAt` in `syncLayout`, `boardId` in the preview draft),
+  `src/ui/github-settings.tsx` (the picker). Tests: new `tests/project_selection.test.ts`;
+  `tests/layout_wiring.test.ts`, `tests/multi_project_layout.test.ts` and `tests/sync_worker.test.ts` carry the new
+  `updatedAt` field.
+- **Headless route.** `syncLayout` lists `projects[]` with `{ id, name, file, present, updatedAt }`. `syncPreview`
+  with no draft returns `selection`; call it again with `draft: { repository, branch, boardId }` to choose, store the
+  returned `config` in `sync.json` (`mode: "join"`), then `syncBind`. A Seed with no binding is refused while
+  projects are registered. Exact steps are in
+  [Architecture](docs/ARCHITECTURE.md#headless-setup-without-the-settings-page).
+- **State.** `bun test` in `plugins/kanban`: 316 pass / 0 fail / 2,183 assertions / 26 files, exit 0 (was 310 pass /
+  0 fail / 2,144 / 25); three consecutive runs on the final files. `bun run typecheck` exit 0. `bun run build`
+  exit 0 (46 modules, `gui-experimental.cjs` 183.91 kB). `node --test tests/gui_smoke.test.mjs`: 28 pass, exit 0;
+  `node scripts/design-check.mjs` 0 problems, exit 0; root `node scripts/check-docs-links.mjs` exit 0.
+  One earlier full run hit the known legacy-identity flake in `tests/sync_worker.test.ts` once; that test passed
+  alone and in three consecutive full reruns, and no assertion in this workstream touches it.
+- **Mutation evidence.** Disabling the Seed guard failed the no-duplicate and unreadable-index tests; making the
+  draft ignore `boardId` failed the selection-bind test. Both were restored before the final run.
+- **Open.** No live GitHub call or credential was used; the private-repository round trip for the selection flow is
+  unverified. No commit or push. `dist/gui-experimental.cjs` is the rebuild `bun run build` produced from these
+  sources.
+
+**Next:** Build reviews the selection flow and the Settings picker; the owner picks a project in the packaged Desktop
+to confirm the picker renders. Evidence:
+[ws-kanban-multi-project-sync-20261129](docs/planning/operations/ws-kanban-multi-project-sync-20261129.md).
+
 ## 2026-11-29: the worker and binding now sync through the multi-project layout
 
 `7eb064a` wired the layout into the code that actually syncs: the worker, the binding flow, the server entry points

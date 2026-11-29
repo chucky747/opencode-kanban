@@ -289,8 +289,8 @@ describe("multi-project layout", () => {
     repository.seed(branch, `boards/archive/stray-${now.replace(/:/g, "-")}.json`, "{}")
     const first = await lib.verify()
     expect(first.projects).toEqual([
-      { id: "project-a", name: "Alpha", file: "boards/alpha.json", present: true },
-      { id: "project-b", name: "Beta", file: "boards/beta.json", present: true },
+      { id: "project-a", name: "Alpha", file: "boards/alpha.json", present: true, updatedAt: now },
+      { id: "project-b", name: "Beta", file: "boards/beta.json", present: true, updatedAt: now },
     ])
     expect(first.archived).toEqual([])
     expect(first.unregistered).toEqual(["boards/archive/stray-2026-11-29T10-00-00.000Z.json", "boards/stray.json"])

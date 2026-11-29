@@ -172,6 +172,15 @@
 - A new file entry defaults to Join and does not start networking on its own. `syncBind` rereads the entry,
   validates the private repository, uses an exact branch head, and backs up the original board before changing it.
   Seed verifies the document is absent and requires reported write access. Join downloads without publishing.
+  **A Seed never creates a duplicate beside a registered project.** When a project has no local binding and
+  `boards/index.json` lists projects, preview reports `selection` — each project's name, ID, file and the board
+  file's `updatedAt` — and `required: true`; the Settings page offers a project picker instead of Seed, and bind
+  refuses a Seed with a message naming the registered projects. Choosing one runs preview again with the chosen
+  board ID, so the config that is saved carries it, and the Join binds to that project's board without writing to
+  the repository. A board ID already saved in owner settings is used silently, exactly as before: no picker, no
+  extra reads. An absent or empty index keeps today's Seed behaviour and preview states why in `selection.reason`;
+  a corrupt or unreadable index refuses instead, because it may name the owner's projects. Adding a genuinely new
+  project to a populated repository is the explicit `register` entry point, never an automatic Seed.
   The native confirmation pins the approved head and local revision; replacing a non-empty working copy requires
   both. A local board change invalidates a stale preview. If GitHub accepted Seed but the response was lost or
   the local receipt could not be saved, Seed refuses to overwrite that document on retry; inspect it before
@@ -221,7 +230,8 @@
   connected, syncing or attention on the Board.
 - `syncStatus`, `syncInfo`, `syncPreview`, `syncBind`, `syncDisconnect`, `syncNow`, `syncReload`, and `syncConflicts`
   take the same selected-session route as board reads. Preview returns counts and connection metadata, not
-  remote card or comment content, and writes neither to disk nor to GitHub. RPC never edits `sync.json`.
+  remote card or comment content, and writes neither to disk nor to GitHub; for an unbound project it also returns
+  the `selection` list described below. RPC never edits `sync.json`.
   `syncChanged` reports status, while the existing `changed` event still refreshes boards on revision changes.
   Conflict review shows the retained and attempted values as text; Keep and Reapply use the normal versioned
   board edit route. Reapply is available for recoverable local operations only.
@@ -237,9 +247,21 @@ writer and do not edit board storage directly.
    or an unsupported interval and stops network work; it never repairs an invalid file.
 2. Call RPC `syncPreview` with the project's `sessionID`. It returns the exact branch `head`, local and remote
    counts, `private`, `writeAccess`, `localEmpty` and whether anything was quarantined. It writes to neither board.
+   **To join one of several registered projects, choose it here or read the list from `syncLayout` first.**
+   - `syncLayout` returns `projects[]` with `{ id, name, file, present, updatedAt }` — the same report that shows
+     `index`, `registered`, `unregistered` and `problems`, with no network write.
+   - `syncPreview` called with no draft returns `selection` for an unbound project: `{ required, reason,
+     projects: [{ id, name, file, updatedAt }] }`. `required: true` means the repository already registers
+     projects and a Seed would duplicate one; `required: false` states why a Seed is offered (absent or empty
+     index). A corrupt index makes the call fail instead of returning an empty list.
+   - Select by calling `syncPreview` with `draft: { repository, branch, boardId: <chosen id> }`. The reply has
+     `remotePresent: true` and a `config.boardId` equal to the chosen project; save that config (step 1, `mode:
+     "join"`) and bind. An ID that is not in the index is refused and names the registered projects. Calling
+     `syncPreview` with a draft and no `boardId` never returns a Seed plan while projects are registered.
 3. For Join over a non-empty local board, add `approval: { head, version }` from that preview. Join refuses to
    replace a non-empty board without it. Seed needs no approval, refuses when the remote document already exists,
-   and requires reported write access.
+   and requires reported write access. A Seed with no local binding also refuses while `boards/index.json` lists a
+   project; join or select one instead.
 4. Call RPC `syncBind` once. It backs up the original board, then seeds or joins. Its immediate reply can still be
    `needs-attention` until the worker's next tick; `connected` follows.
 5. Use `syncStatus`, `syncNow`, `syncConflicts` and `syncDisconnect` with the same selected-session input.
@@ -323,9 +345,13 @@ to 64 file additions in one atomic commit.
 `src/sync/layout-remote.ts` is the adapter that connects them to the code that actually syncs.
 `layoutTransport()` presents one project's `boards/<slug>.json` as the same wire document the worker and binding
 already understand and turns every write into the atomic index-plus-file commit; its `layoutStatus()` is the
-read-only report behind the layout view. The wired path is shipped, not pending: `worker.ts` builds its remote from
+read-only report behind the layout view, and `catalog()` is the read-only project list (with each board file's
+`updatedAt`) the selection flow uses. `catalog()` distinguishes `absent`, `empty`, `listed`, `legacy` and
+`unreadable`: a corrupt index is never presented as an empty one, so a caller cannot accidentally Seed beside
+projects it failed to read. The wired path is shipped, not pending: `worker.ts` builds its remote from
 `layoutTransport` and every read and write below that point resolves the project's file through `boards/index.json`
-at the exact head; `bind.ts` seeds through it (a Seed is the one write allowed to register a project); `server.ts`
+at the exact head; `bind.ts` seeds through it (a Seed is the one write allowed to register a project, and only
+when no registered project was found); `server.ts`
 registers, renames, archives, migrates and reports through `boardLibrary`; `rpc.ts` exposes the read-only `syncLayout`
 view. A project's board ID is the identity throughout — it is the index entry's `id` and the wire document's
 `boardId`, so a read cannot land on another project's file.

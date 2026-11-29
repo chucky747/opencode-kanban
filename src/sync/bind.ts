@@ -1,11 +1,17 @@
 import { encodeBoard, emptyBoard } from "../model"
-import { commitId, repoName, targetKey, validateConfig, type SyncConfig } from "./config"
+import { commitId, repoName, syncIdentifier, targetKey, validateConfig, type SyncConfig } from "./config"
 import { DEFAULT_REMOTE_PATH, encodeRemote, GitHubError, MAX_REMOTE_BYTES, validateRemote, type GitHubTransport } from "./github"
-import { layoutTransport } from "./layout-remote"
+import { layoutTransport, type LayoutProjectStatus } from "./layout-remote"
 import { cleanValue, equal, projectBoard } from "./projection"
 import type { WorkerStore } from "./worker"
 
-export type PreviewDraft = { repository: string; branch: string }
+/** A brand-new connection being tested. `boardId` picks one of the registered projects to join. */
+export type PreviewDraft = { repository: string; branch: string; boardId?: string }
+/**
+ * Why a fresh connection may not simply Seed: every project already registered in
+ * `boards/index.json`, so the caller must choose one (or learn that none is).
+ */
+export type PreviewSelection = { required: boolean; reason: string; projects: LayoutProjectStatus[] }
 type Dependencies = {
   transport: GitHubTransport
   store: Pick<WorkerStore, "inspect" | "setConfig" | "reconcile">
@@ -25,7 +31,7 @@ const connecting = new Set<string | object>()
 
 export function bindingActions(deps: Dependencies) {
   const { transport } = deps
-  async function inspect(config: SyncConfig, current: Snapshot, discoverBoardId = false) {
+  async function inspect(config: SyncConfig, current: Snapshot, options: { discover?: boolean; catalog?: boolean } = {}) {
     const { repo, branch, path } = config
     const access = await transport.check(repo)
     if (!access.connected || !access.private) throw new GitHubError("private")
@@ -38,6 +44,12 @@ export function bindingActions(deps: Dependencies) {
     if (metadata.id !== repo.id) throw new GitHubError("unsafe")
     const layout = layoutTransport({ transport, repo, branch, projectId: config.boardId, legacyPath: path,
       defaultBranch: metadata.defaultBranch })
+    const local = current?.board ?? emptyBoard()
+    const projection = projectBoard(local, deps.checkout)
+    // The project list is read before the document: a corrupt index is never
+    // mistaken for an empty repository that would invite a duplicate Seed.
+    const catalogue = options.catalog ? await layout.catalog(head) : undefined
+    if (catalogue?.state === "unreadable") return { local, projection, access, head, remote: undefined, catalog: catalogue }
     let remote
     let downloaded
     try { downloaded = await layout.read(repo, branch, path, head) } catch (error) {
@@ -47,22 +59,21 @@ export function bindingActions(deps: Dependencies) {
     if (downloaded) {
       if (downloaded.commit !== head || Buffer.byteLength(downloaded.text) > MAX_REMOTE_BYTES) throw new GitHubError("unsafe")
       let boardId = config.boardId
-      if (discoverBoardId) {
+      if (options.discover) {
         try { boardId = JSON.parse(downloaded.text)?.boardId } catch { throw new GitHubError("unsafe") }
       }
       const decoded = validateRemote(downloaded.text, { boardId })
       if ("error" in decoded) throw new GitHubError(decoded.error === "schema" ? "schema" : "unsafe")
       remote = decoded.value
     }
-    const local = current?.board ?? emptyBoard()
-    const projection = projectBoard(local, deps.checkout)
-    return { local, projection, access, head, remote }
+    return { local, projection, access, head, remote, catalog: catalogue }
   }
 
   async function preview(draft?: PreviewDraft) {
     let config = await deps.readConfig()
     const current = await deps.store.inspect()
     if (current?.error) error("Export and recover the unreadable board before connecting.")
+    let selectedId: string | undefined
     if (draft) {
       if (config) error("Disconnect the saved connection before testing another target.")
       const name = draft.repository.trim().replace(/^https:\/\/github\.com\//i, "").replace(/\/$/, "")
@@ -73,9 +84,16 @@ export function bindingActions(deps: Dependencies) {
       const saved = current?.sync?.config
       const branch = draft.branch.trim() || found.defaultBranch
       const prior = saved && saved.repo.id === found.repo.id && saved.branch === branch ? saved : undefined
+      const selected = draft.boardId?.trim() || undefined
+      if (selected !== undefined && !syncIdentifier(selected)) throw new GitHubError("unsafe")
+      selectedId = selected
+      if (prior && selected && selected !== prior.boardId) {
+        error("This machine is already bound to a different project in this repository.")
+      }
+      const boardId = prior?.boardId ?? selected ?? deps.makeBoardId()
       config = validateConfig({
         ...(prior ? validateConfig(prior) : {
-          version: 1, boardId: deps.makeBoardId(), path: DEFAULT_REMOTE_PATH, intervalMs: 60_000, paused: false, replica: { name: "Desktop" },
+          version: 1, boardId, path: DEFAULT_REMOTE_PATH, intervalMs: 60_000, paused: false, replica: { name: "Desktop" },
         }),
         repo: found.repo, branch,
       })
@@ -83,8 +101,41 @@ export function bindingActions(deps: Dependencies) {
     if (!config) return error("Select a repository to test.")
     const saved = current?.sync?.config
     if (saved && targetKey(saved) !== targetKey(config)) error("The retained history belongs to a different connection.")
-    const info = await inspect(config, current, Boolean(draft) && !saved)
+    // No binding and no chosen project: this is the one case that may ask the
+    // caller to pick from `boards/index.json` instead of seeding a new board.
+    const choosing = Boolean(draft) && !saved
+    const info = await inspect(config, current, { discover: choosing, catalog: choosing })
     config = { ...config, boardId: info.remote?.boardId ?? config.boardId }
+    let selection: PreviewSelection | undefined
+    if (choosing && info.catalog) {
+      const { state, projects } = info.catalog
+      if (state === "unreadable") {
+        error("The shared board index is unreadable or inconsistent. Nothing was changed; fix or restore it before connecting.")
+      }
+      if (state === "listed") {
+        if (selectedId && !projects.some((entry) => entry.id === config.boardId)) {
+          // A chosen ID that is not in the index would create a duplicate entry.
+          const names = projects.map((entry) => entry.name).join(", ")
+          error(`That project is not registered in this repository's board index. Choose one of: ${names}.`)
+        }
+        if (!info.remote) {
+          selection = {
+            required: true,
+            reason: `This repository already registers ${projects.length} project${projects.length === 1 ? "" : "s"}: ` +
+              `${projects.map((entry) => entry.name).join(", ")}. Choose one to join instead of seeding a duplicate.`,
+            projects,
+          }
+        }
+      } else if (state === "empty" || state === "absent") {
+        selection = {
+          required: false,
+          reason: state === "absent"
+            ? "This repository has no Kanban board index yet, so a Seed will create it and register this project."
+            : "The board index registers no projects, so a Seed will register this project.",
+          projects: [],
+        }
+      }
+    }
     const ordered = (board: typeof info.projection.board) => ({
       cards: board.cards.length, comments: board.comments.length,
       columns: board.columns.map(({ id }) => {
@@ -103,6 +154,7 @@ export function bindingActions(deps: Dependencies) {
         notifications: info.local.notifications.length,
         rewrittenTexts: info.projection.rewrittenTexts,
       },
+      ...(selection && { selection }),
     }
   }
 
@@ -158,10 +210,24 @@ export function bindingActions(deps: Dependencies) {
       const sameSettings = async () => {
         if (!equal(config, await deps.readConfig())) error("Owner settings changed; preview the connection again.")
       }
-      const { local, projection, access, head, remote } = await inspect(config, current)
+      // A Seed with no local binding is the only path that may create a project
+      // in `boards/index.json`, so it reads the index first: a repo that already
+      // registers projects must be joined, not seeded into a near-duplicate.
+      const guarded = !prior && config.mode === "seed"
+      const { local, projection, access, head, remote, catalog } = await inspect(config, current, { catalog: guarded })
       if (projection.quarantined.length) return error("The board has quarantined data. Review it before connecting.")
       if (config.mode === "seed" ? !!remote : !remote) return error(config.mode === "seed"
         ? "The shared document already exists. Seed would overwrite it." : "There is no shared document to join.")
+      if (catalog) {
+        if (catalog.state === "unreadable") {
+          return error("The shared board index is unreadable or inconsistent. Nothing was changed; fix or restore it before connecting.")
+        }
+        if (catalog.state === "listed") {
+          const names = catalog.projects.map((entry) => entry.name).join(", ")
+          return error(`This repository already registers ${catalog.projects.length} project` +
+            `${catalog.projects.length === 1 ? "" : "s"} (${names}). Choose one to join instead of seeding a duplicate.`)
+        }
+      }
       if (config.approval && (config.approval.head !== head || config.approval.version !== version)) {
         return error("The local board or remote head changed. Disconnect the setup entry and preview again.")
       }

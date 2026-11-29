@@ -53,6 +53,8 @@ export type LayoutTransport = Pick<GitHubTransport, "repo" | "head" | "read" | "
   proveAbsent: NonNullable<GitHubTransport["proveAbsent"]>
   probeHead?: GitHubTransport["probeHead"]
   probeDocument: NonNullable<GitHubTransport["probeDocument"]>
+  /** Read-only project list used when a caller must choose which registered board to join. */
+  catalog: (at: string) => Promise<LayoutCatalog>
 }
 
 const object = (value: unknown): value is Record<string, unknown> =>
@@ -94,22 +96,58 @@ export function layoutTransport(target: LayoutTarget): LayoutTransport {
 
   // One entry per observed head: the index and its entry. Retries within one
   // observation reuse it; a new head always re-reads the index.
-  let cached: { at: string; index: BoardIndex | null; entry: IndexEntry | null } | undefined
-  async function resolve(at: string): Promise<{ index: BoardIndex | null; entry: IndexEntry | null }> {
+  type LoadedIndex = {
+    at: string; index: BoardIndex | null; entry: IndexEntry | null
+    legacy: boolean; unreadable: boolean
+  }
+  let cached: LoadedIndex | undefined
+  async function load(at: string): Promise<LoadedIndex> {
     if (cached?.at === at) return cached
     const indexText = await readOptional(INDEX_PATH, at)
-    let value: { index: BoardIndex | null; entry: IndexEntry | null }
     if (indexText === undefined) {
       // An old-layout repository is reported, never imported and never overwritten.
-      if (await readOptional(legacyPath, at) !== undefined) throw new GitHubError("legacy_layout")
-      value = { index: null, entry: null }
-    } else {
-      const parsed = parseIndex(indexText.text)
-      if ("error" in parsed) throw new GitHubError(parsed.error === "schema" ? "schema" : "unsafe")
-      value = { index: parsed.value, entry: entryById(parsed.value, projectId) ?? null }
+      const legacy = await readOptional(legacyPath, at) !== undefined
+      cached = { at, index: null, entry: null, legacy, unreadable: false }
+      return cached
     }
-    cached = { at, ...value }
-    return value
+    const parsed = parseIndex(indexText.text)
+    // A corrupt index is not an empty one: the caller is told, never shown an
+    // empty list that would invite a Seed beside the owner's registered projects.
+    cached = "error" in parsed
+      ? { at, index: null, entry: null, legacy: false, unreadable: true }
+      : { at, index: parsed.value, entry: entryById(parsed.value, projectId) ?? null, legacy: false, unreadable: false }
+    return cached
+  }
+  async function resolve(at: string): Promise<{ index: BoardIndex | null; entry: IndexEntry | null }> {
+    const loaded = await load(at)
+    if (loaded.unreadable) throw new GitHubError("unsafe")
+    if (!loaded.index && loaded.legacy) throw new GitHubError("legacy_layout")
+    return { index: loaded.index, entry: loaded.entry }
+  }
+
+  /**
+   * Read-only list of every project the index registers, with the board file's
+   * own `updatedAt`. An unreadable index is reported as such, never as an empty
+   * list: a caller choosing a project must be able to tell "nothing registered"
+   * from "cannot tell what is registered".
+   */
+  async function catalog(at: string): Promise<LayoutCatalog> {
+    const loaded = await load(at)
+    if (loaded.unreadable) return { state: "unreadable", projects: [] }
+    if (!loaded.index) return { state: loaded.legacy ? "legacy" : "absent", projects: [] }
+    const projects: LayoutProjectStatus[] = []
+    for (const entry of loaded.index.projects) {
+      const file = await readOptional(entry.file, at)
+      if (file === undefined) {
+        projects.push({ id: entry.id, name: entry.name, file: entry.file, present: false, updatedAt: null })
+        continue
+      }
+      const parsed = validateBoardFile(file.text, { projectId: entry.id })
+      const agrees = !("error" in parsed) && parsed.value.projectName === entry.name && parsed.value.boardId === entry.id
+      projects.push({ id: entry.id, name: entry.name, file: entry.file, present: agrees,
+        updatedAt: agrees ? (parsed as { value: BoardFile }).value.updatedAt : null })
+    }
+    return { state: projects.length ? "listed" : "empty", projects }
   }
 
   async function readDocument(at: string) {
@@ -202,6 +240,7 @@ export function layoutTransport(target: LayoutTarget): LayoutTransport {
       if (transport.proveAbsent) return transport.proveAbsent(repo, INDEX_PATH, at)
       throw new GitHubError("unsafe")
     },
+    catalog,
     commit,
     ...(transport.check && { check: (ref) => transport.check!(ref) }),
     assertDescendant: (ref, previous, current) => transport.assertDescendant(ref, previous, current),
@@ -230,7 +269,18 @@ export function layoutTransport(target: LayoutTarget): LayoutTransport {
   }
 }
 
-export type LayoutProjectStatus = { id: string; name: string; file: string; present: boolean }
+export type LayoutProjectStatus = {
+  id: string; name: string; file: string; present: boolean
+  /** The board file's own published timestamp; null when the file is missing or unreadable. */
+  updatedAt: string | null
+}
+/**
+ * `absent` is no index on the branch, `empty` an index with no projects,
+ * `listed` a readable index with projects, `legacy` the old one-file-per-branch
+ * layout, and `unreadable` an index that could not be parsed or validated.
+ */
+export type LayoutCatalogState = "absent" | "empty" | "listed" | "legacy" | "unreadable"
+export type LayoutCatalog = { state: LayoutCatalogState; projects: LayoutProjectStatus[] }
 export type LayoutArchiveStatus = LayoutProjectStatus & { archive: string }
 export type LayoutStatus = {
   branch: string
@@ -276,7 +326,8 @@ export async function layoutStatus(target: Omit<LayoutTarget, "name"> & { projec
     present: true, projects: verified.index.projects.length, archived: verified.index.archived.length,
     retired: verified.index.retired.length,
   }, registered, file, projects: verified.projects,
-  archived: verified.archived.map(({ id, name, file: board, archive, present }) => ({ id, name, file: board, archive, present })),
+  archived: verified.archived.map(({ id, name, file: board, archive, present, updatedAt }) =>
+    ({ id, name, file: board, archive, present, updatedAt })),
   unregistered: verified.unregistered, legacy: false, problems: verified.problems }
 }
 

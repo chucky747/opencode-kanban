@@ -442,27 +442,33 @@ export function boardLibrary(deps: LibraryDependencies) {
      */
     async verify(): Promise<{
       head: string; index: BoardIndex; problems: string[]
-      projects: { id: string; name: string; file: string; present: boolean }[]
-      archived: { id: string; name: string; file: string; archive: string; present: boolean }[]
+      projects: { id: string; name: string; file: string; present: boolean; updatedAt: string | null }[]
+      archived: { id: string; name: string; file: string; archive: string; present: boolean; updatedAt: string | null }[]
       unregistered: string[] | null
     }> {
       const current = await snapshot()
       const index = requireIndex(current)
       const problems: string[] = []
-      const projects: { id: string; name: string; file: string; present: boolean }[] = []
+      const projects: { id: string; name: string; file: string; present: boolean; updatedAt: string | null }[] = []
       for (const entry of index.projects) {
         try {
-          await readEntry(entry, current.head)
-          projects.push({ id: entry.id, name: entry.name, file: entry.file, present: true })
+          const { file } = await readEntry(entry, current.head)
+          projects.push({ id: entry.id, name: entry.name, file: entry.file, present: true, updatedAt: file.updatedAt })
         } catch (error) {
-          projects.push({ id: entry.id, name: entry.name, file: entry.file, present: false })
+          projects.push({ id: entry.id, name: entry.name, file: entry.file, present: false, updatedAt: null })
           problems.push(`${entry.id}: ${error instanceof BoardLibraryError ? error.code : "unreadable"}`)
         }
       }
-      const archived: { id: string; name: string; file: string; archive: string; present: boolean }[] = []
+      const archived: { id: string; name: string; file: string; archive: string; present: boolean; updatedAt: string | null }[] = []
       for (const entry of index.archived) {
         const copy = await readText(entry.archive, current.head)
-        archived.push({ id: entry.id, name: entry.name, file: entry.file, archive: entry.archive, present: copy !== undefined })
+        let updatedAt: string | null = null
+        if (copy !== undefined) {
+          const parsed = validateBoardFile(copy, { projectId: entry.id })
+          if (!("error" in parsed)) updatedAt = parsed.value.updatedAt
+        }
+        archived.push({ id: entry.id, name: entry.name, file: entry.file, archive: entry.archive, present: copy !== undefined,
+          updatedAt })
         if (copy === undefined) problems.push(`${entry.id}: archive_missing`)
       }
       const known = new Set<string>([INDEX_PATH, ...index.projects.map((entry) => entry.file),

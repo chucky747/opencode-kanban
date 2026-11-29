@@ -213,8 +213,8 @@ test("register, publish, rename and archive round trip through the server entry 
     const layout = await worker.layout()
     expect(layout).toMatchObject({ registered: false, file: null, legacy: false, problems: [],
       index: { present: true, projects: 0, archived: 1 } })
-    expect(layout.archived).toEqual([{ id: config.boardId, name: "Renamed Project", file: "boards/wired-project.json",
-      archive: archived.entry.archive, present: true }])
+    expect(layout.archived).toMatchObject([{ id: config.boardId, name: "Renamed Project", file: "boards/wired-project.json",
+      archive: archived.entry.archive, present: true, updatedAt: expect.any(String) }])
 
     // A file the index does not name is reported, not adopted.
     repository.write("boards/stray.json", "{}")

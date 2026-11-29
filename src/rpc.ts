@@ -30,13 +30,16 @@ const syncStatus = S.Struct({
   pending: S.Int, conflicts: S.Int, message: S.optionalKey(S.String),
 })
 const statusResult = { input: standard(S.Struct(session)), output: standard(S.Struct({ ...project, status: syncStatus })), errors }
-const layoutProjects = S.Array(S.Struct({ id: S.String, name: S.String, file: S.String, present: S.Boolean }))
+const layoutProjects = S.Array(S.Struct({
+  id: S.String, name: S.String, file: S.String, present: S.Boolean, updatedAt: S.NullOr(S.String),
+}))
 const layoutView = S.Struct({
   branch: S.String, head: S.NullOr(S.String),
   index: S.Struct({ present: S.Boolean, projects: S.Int, archived: S.Int, retired: S.Int }),
   registered: S.Boolean, file: S.NullOr(S.String),
   projects: layoutProjects,
-  archived: S.Array(S.Struct({ id: S.String, name: S.String, file: S.String, archive: S.String, present: S.Boolean })),
+  archived: S.Array(S.Struct({ id: S.String, name: S.String, file: S.String, archive: S.String, present: S.Boolean,
+    updatedAt: S.NullOr(S.String) })),
   unregistered: S.NullOr(S.Array(S.String)), legacy: S.Boolean, problems: S.Array(S.String),
 })
 const diagnoseOutput = standard(S.Struct({
@@ -96,7 +99,9 @@ export const KanbanRpc = Rpc.define({
       errors,
     },
     syncPreview: {
-      input: standard(S.Struct({ ...session, draft: S.optionalKey(S.Struct({ repository: S.String, branch: S.String })) })),
+      input: standard(S.Struct({ ...session, draft: S.optionalKey(S.Struct({
+        repository: S.String, branch: S.String, boardId: S.optionalKey(S.String),
+      })) })),
       output: standard(S.Struct({ ...project, preview: PreviewSchema })),
       errors,
     },
