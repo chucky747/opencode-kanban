@@ -101,6 +101,10 @@ export const defineServerPlugin = (activate = setupProjectSync) => Plugin.define
         Effect.map(({ projectID }) => status(projectID)),
         Effect.mapError((error) => rpc.error("board_error", message(error), {})),
       ),
+      syncLayout: ({ sessionID }, rpc) => resolve(sessionID as SessionID).pipe(
+        Effect.flatMap(({ projectID }) => promise(async () => ({ projectID, layout: await sync!.layout() }))),
+        Effect.mapError((error) => rpc.error("board_error", message(error), {})),
+      ),
       syncNow: ({ sessionID }, rpc) => resolve(sessionID as SessionID).pipe(
         Effect.map(({ projectID }) => { sync?.now(); return status(projectID) }),
         Effect.mapError((error) => rpc.error("board_error", message(error), {})),

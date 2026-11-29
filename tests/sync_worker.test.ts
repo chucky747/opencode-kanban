@@ -10,7 +10,8 @@ import { preparePublish, read, setConfig, write, type StoredBoard } from "../src
 import { bindingKey, type SyncConfig } from "../src/sync/config"
 import { encodeRemote, GitHubError, MAX_REMOTE_CONFLICTS, publish, validateRemote, type GitHubTransport } from "../src/sync/github"
 import { identityStore } from "../src/sync/identity"
-import { projectBoard } from "../src/sync/projection"
+import { addProject, emptyIndex, encodeIndex, INDEX_PATH } from "../src/sync/layout"
+import { projectBoard, stableStringify } from "../src/sync/projection"
 import { diffBoards } from "../src/sync/changes"
 import { setupProjectSync } from "../src/sync/server"
 import { listProjects, readConfigFile, removeProject, writeProject } from "../src/sync/settings-store"
@@ -70,11 +71,28 @@ function clock() {
   }
 }
 
+/**
+ * An in-memory repository that speaks the multi-project layout: `boards/index.json`
+ * plus this project's `boards/<slug>.json`. `document()` still exposes the wire
+ * document, so every existing assertion about the shared board is unchanged.
+ */
 function fixtureTransport(now: () => number) {
+  const projectId = config.boardId
+  const projectName = "Fixture board"
+  const boardPath = "boards/fixture-board.json"
+  const stamp = "1970-01-01T00:00:00.000Z"
   let headNumber = 1
   const head = () => headNumber.toString(16).padStart(40, "0")
-  let document = encodeRemote(config.boardId, projectBoard(emptyBoard()).board, {}, [])
-  const calls = { repo: [] as number[], head: [] as number[], commit: [] as number[], read: [] as string[] }
+  const emptyWire = JSON.parse(encodeRemote(config.boardId, projectBoard(emptyBoard()).board, {}, [])) as
+    { updatedAt: string; board: ReturnType<typeof projectBoard>["board"] }
+  const created = addProject(emptyIndex(stamp), { id: projectId, name: projectName }, stamp)
+  if ("error" in created) throw new Error(created.error)
+  let indexText = encodeIndex(created.index)
+  let boardText = JSON.stringify({ schema: 2, projectId, projectName, version: 1, updatedAt: emptyWire.updatedAt,
+    boardId: projectId, board: emptyWire.board, accepted: {}, conflicts: [] })
+  const extra = new Map<string, string>()
+  const calls = { repo: [] as number[], head: [] as number[], commit: [] as number[], read: [] as string[],
+    single: [] as string[] }
   let blocked: (() => Promise<void>) | undefined
   let fault: GitHubError | undefined
   let loseReply = false, contend = false
@@ -83,40 +101,66 @@ function fixtureTransport(now: () => number) {
   // between the branch head and the document, never as a durable fault.
   let raced = 0
   let raceKind: "head" | "document" = "document"
-  const racedDocument = () => {
-    const parsed = JSON.parse(document) as Record<string, unknown>
-    parsed.extra = true
-    return JSON.stringify(parsed)
+  const parsed = () => JSON.parse(boardText) as Record<string, unknown>
+  const wire = () => {
+    const doc = parsed()
+    if (doc.schema !== 2 || typeof doc.projectId !== "string" || !doc.board) return boardText
+    return stableStringify({ schema: 2, boardId: doc.boardId, board: doc.board, accepted: doc.accepted,
+      conflicts: doc.conflicts, updatedAt: doc.updatedAt })
   }
+  const setWire = (text: string) => {
+    const checked = validateRemote(text, { boardId: config.boardId })
+    if ("error" in checked) throw new Error("Invalid fixture")
+    const current = parsed()
+    boardText = JSON.stringify({ ...current, version: Number(current.version) + 1, updatedAt: checked.value.updatedAt,
+      boardId: checked.value.boardId, board: checked.value.board, accepted: checked.value.accepted,
+      conflicts: checked.value.conflicts })
+    headNumber++
+  }
+  const racedBoard = () => JSON.stringify({ ...parsed(), extra: true })
   const peer = (title: string, changeID?: string) => {
-    const decoded = validateRemote(document, config)
-    if ("error" in decoded) throw new Error("Invalid fixture")
-    const { board, accepted, conflicts } = decoded.value
+    const checked = validateRemote(wire(), config)
+    if ("error" in checked) throw new Error("Invalid fixture")
+    const { board, accepted, conflicts } = checked.value
     const local = { ...board, cards: board.cards.map((c) => ({ ...c, sessions: [] })), notifications: [] }
     const env = defaultEnv("Peer")
     const next = changeID ? updateCard(local, changeID, { title }, env) : createCard(local, { title }, env).board
-    document = encodeRemote(config.boardId, projectBoard(next).board, accepted, conflicts)
-    headNumber++
+    setWire(encodeRemote(config.boardId, projectBoard(next).board, accepted, conflicts))
   }
   const transport: GitHubTransport = {
     async repo() { calls.repo.push(now()); if (fault) throw fault; return { ...metadata } },
     async head() { calls.head.push(now()); await blocked?.(); if (fault) throw fault; return head() },
-    async read(_ref, _branch, _path, commit) {
+    async read(_ref, _branch, path, commit) {
       calls.read.push(commit!)
-      expect(commit).toBe(head())
-      if (raced > 0) {
+      if (path === "board.json") throw new GitHubError("missing")
+      if (raced > 0 && (raceKind === "head" || path === boardPath)) {
         raced--
         return raceKind === "head"
-          ? { text: document, commit: (headNumber + 1).toString(16).padStart(40, "0"), blob: "fixture" }
-          : { text: racedDocument(), commit: commit!, blob: "fixture" }
+          ? { text: path === INDEX_PATH ? indexText : boardText,
+            commit: (headNumber + 1).toString(16).padStart(40, "0"), blob: "fixture" }
+          : { text: racedBoard(), commit: commit!, blob: "fixture" }
       }
-      return { text: document, commit: head(), blob: "fixture" }
+      const text = path === INDEX_PATH ? indexText : path === boardPath ? boardText : extra.get(path)
+      if (text === undefined) throw new GitHubError("missing")
+      return { text, commit: commit ?? head(), blob: "fixture" }
     },
     async commit(_ref, request) {
       calls.commit.push(now())
       expect(request.expectedHead).toBe(head())
       if (contend) { contend = false; peer("Concurrent"); throw new GitHubError("conflict") }
-      document = request.text
+      if (!request.files) {
+        // Test-only peer simulation through the old codec. The wiring below is
+        // asserted to send `files` only; this branch exists for these fixtures.
+        calls.single.push(request.path)
+        setWire(request.text)
+        if (loseReply) { loseReply = false; throw new GitHubError("timeout") }
+        return { head: head() }
+      }
+      for (const file of request.files) {
+        if (file.path === INDEX_PATH) indexText = file.text
+        else if (file.path === boardPath) boardText = file.text
+        else extra.set(file.path, file.text)
+      }
       headNumber++
       if (loseReply) { loseReply = false; throw new GitHubError("timeout") }
       return { head: head() }
@@ -124,8 +168,22 @@ function fixtureTransport(now: () => number) {
     async assertDescendant(_ref, previous, current) { expect(previous < current).toBe(true) },
     async check() { return { connected: true, private: true, account: "fixture", writeAccess: "verified" } },
   }
-  return { calls, transport, peer, document: () => document,
-    advance: (text: string) => { document = text; headNumber++; return head() },
+  return { calls, transport, peer, document: wire,
+    advance: (text: string) => {
+      if (!("error" in validateRemote(text, { boardId: config.boardId }))) { setWire(text); return head() }
+      // Model an incompatible or corrupt board file: the index still lists it,
+      // and the file carries the schema or keys a real writer would leave.
+      let doc: Record<string, unknown> = {}
+      try { doc = JSON.parse(text) as Record<string, unknown> } catch { /* keep the raw text */ }
+      if (doc.boardId !== undefined || doc.projectId !== undefined) {
+        const current = parsed()
+        boardText = JSON.stringify({ ...current, ...doc, version: Number(current.version) + 1 })
+      } else boardText = text
+      headNumber++
+      return head()
+    },
+    file: (path: string) => path === INDEX_PATH ? indexText : path === boardPath ? boardText : extra.get(path),
+    boardPath: () => boardPath,
     fail: (error?: GitHubError) => { fault = error },
     block: (fn?: () => Promise<void>) => { blocked = fn },
     wobble: (count = 1, kind: "head" | "document" = "document") => { raced = count; raceKind = kind },
@@ -585,6 +643,16 @@ test("disconnect requires owner file removal and preserves queued board history 
   expect(s.github.calls.commit).toEqual([])
 }))
 
+test("the layout verify surface reports the registered project and its file", async () => withServer(async (s) => {
+  const a = await s.open("layout")
+  await s.time.at(0)
+  const result = await a.rpc("syncLayout")
+  expect(result.layout).toMatchObject({ branch: "main", index: { present: true, projects: 1, archived: 0 },
+    registered: true, file: "boards/fixture-board.json", legacy: false, problems: [], unregistered: null })
+  expect(result.layout.projects).toEqual([{ id: config.boardId, name: "Fixture board",
+    file: "boards/fixture-board.json", present: true }])
+}))
+
 test("a fresh settings entry never auto-joins; only the selected project's bind RPC joins it", async () => withServer(async (s) => {
   const other = "project-for-explicit-bind"
   await writeProject(s.file, other, config)
@@ -806,10 +874,18 @@ async function conditionalFixture(file: string, options: { intervalMs?: number; 
   const time = clock()
   const store = memoryStore()
   const identity = identityStore(key, join(dirname(file), "conditional"))
+  const projectId = config.boardId, projectName = "Fixture board", boardPath = "boards/fixture-board.json"
+  const stamp = "1970-01-01T00:00:00.000Z"
   let headNumber = 1
   const headValue = () => headNumber.toString(16).padStart(40, "0")
+  const created = addProject(emptyIndex(stamp), { id: projectId, name: projectName }, stamp)
+  if ("error" in created) throw new Error(created.error)
+  const indexText = encodeIndex(created.index)
+  const initial = JSON.parse(encodeRemote(config.boardId, projectBoard(emptyBoard()).board, {}, [])) as
+    { updatedAt: string; board: ReturnType<typeof projectBoard>["board"] }
+  let boardText = JSON.stringify({ schema: 2, projectId, projectName, version: 1, updatedAt: initial.updatedAt,
+    boardId: projectId, board: initial.board, accepted: {}, conflicts: [] })
   const state = {
-    document: encodeRemote(config.boardId, projectBoard(emptyBoard()).board, {}, []),
     headEtag: '"head-1"', docEtag: '"doc-1"', pollAfterMs: options.pollAfterMs,
     heads: 0, reads: 0, commits: 0,
   }
@@ -818,9 +894,11 @@ async function conditionalFixture(file: string, options: { intervalMs?: number; 
   const transport: GitHubTransport = {
     async repo() { return { id: "123", private: true, defaultBranch: "main" } },
     async head() { throw new Error("the conditional watcher must use probeHead") },
-    async read(_ref, _branch, _path, commit) {
+    async read(_ref, _branch, path, commit) {
       state.reads++
-      return { text: state.document, commit: commit!, blob: "fixture" }
+      const text = path === INDEX_PATH ? indexText : path === boardPath ? boardText : undefined
+      if (text === undefined) throw new GitHubError("missing")
+      return { text, commit: commit ?? headValue(), blob: "fixture" }
     },
     async commit() { state.commits++; throw new Error("no commit expected") },
     async assertDescendant() {},
@@ -833,12 +911,13 @@ async function conditionalFixture(file: string, options: { intervalMs?: number; 
       return { notModified: false, value: { head: headValue() }, etag: state.headEtag,
         ...(state.pollAfterMs && { pollAfterMs: state.pollAfterMs }) }
     },
-    async probeDocument(_ref, _branch, _path, commit, etag) {
+    async probeDocument(_ref, _branch, path, commit, etag) {
       await blocked?.()
       if (fault) throw fault
       if (etag === state.docEtag) return { notModified: true }
       state.reads++
-      return { notModified: false, value: { text: state.document, commit: commit!, blob: "fixture" }, etag: state.docEtag }
+      const text = path === INDEX_PATH ? indexText : boardText
+      return { notModified: false, value: { text, commit: commit!, blob: "fixture" }, etag: state.docEtag }
     },
   }
   await setConfig(store, key, config, { expectedVersion: 0, join: {
@@ -855,9 +934,13 @@ async function conditionalFixture(file: string, options: { intervalMs?: number; 
     readConfig: async () => (await readConfigFile(file))[key],
     emit: (status) => events.push(status), changed: (version) => changed.push(version), log: () => {},
   })
-  return { time, state, count, events, changed, worker, store, transport,
+  return { time, state, count, events, changed, worker, store, transport, boardPath: () => boardPath,
     advance(document: string) {
-      state.document = document
+      const checked = validateRemote(document, { boardId: config.boardId })
+      if ("error" in checked) throw new Error("Invalid fixture")
+      const current = JSON.parse(boardText) as Record<string, unknown>
+      boardText = JSON.stringify({ ...current, version: Number(current.version) + 1, updatedAt: checked.value.updatedAt,
+        board: checked.value.board, accepted: checked.value.accepted, conflicts: checked.value.conflicts })
       headNumber++
       state.headEtag = `"head-${headNumber}"`
       state.docEtag = `"doc-${headNumber}"`
@@ -882,7 +965,8 @@ test("a 304 conditional check writes and emits nothing across five idle checks; 
     fixture.advance(encodeRemote(config.boardId,
       projectBoard(createCard(emptyBoard(), { title: "Conditional peer" }, defaultEnv("Peer")).board).board, {}, []))
     await fixture.time.at(180_000)
-    expect(fixture.state.reads).toBe(reads + 1)
+    // A new head is read as the index plus the project's board file.
+    expect(fixture.state.reads).toBe(reads + 2)
     expect(fixture.changed.length).toBeGreaterThan(0)
     expect(fixture.events).toHaveLength(1)
     expect((await read(fixture.store, key))!.board.cards.map((card) => card.title)).toContain("Conditional peer")
@@ -982,7 +1066,9 @@ test("one head/digest race during a publish read is retried quietly and reports 
     expect(status.lastCheckAt).toBe(30_250)
     expect(f.events).toHaveLength(reported)
     expect(f.events.some((e) => e.state === "needs-attention" || e.state === "error" || e.state === "syncing")).toBe(false)
-    expect(f.github.calls.read).toHaveLength(3)
+    // Startup reads the index and the board; the raced attempt reads the index
+    // only (it is refused before the board is fetched); the retry reads both.
+    expect(f.github.calls.read).toHaveLength(5)
     expect(f.github.calls.commit).toEqual([])
     expect(f.changed.length).toBeGreaterThan(0)
     const saved = (await read(f.store, key))!
@@ -1004,7 +1090,9 @@ test("two consecutive raced reads still recover inside the bounded retry budget 
     expect(f.worker.status()).toMatchObject({ state: "connected", pending: 0, conflicts: 0, lastCheckAt: 30_750 })
     expect(f.events).toHaveLength(reported)
     expect(f.events.map((e) => e.state)).toEqual(["connected"])
-    expect(f.github.calls.read).toHaveLength(4)
+    // Startup plus three document attempts: the index is read once per head and
+    // the board file on each attempt.
+    expect(f.github.calls.read).toHaveLength(6)
     expect(f.github.calls.commit).toEqual([])
     expect((await read(f.store, key))!.board.cards.map((card) => card.title)).toEqual(["Peer during two races"])
   } finally { await f.worker.stop() }
@@ -1021,7 +1109,8 @@ test("a document that stays invalid after the bounded retries reports one attent
     expect(f.events[0]!.message).toBe(new GitHubError("unsafe").message)
     expect(f.events[0]!.message).toBe("The GitHub binding, history, response, or board is unsafe.")
     // Initial attempt plus exactly two retries, then the existing safe report.
-    expect(f.github.calls.read).toHaveLength(3)
+    // The index is read once for this head; each attempt reads the board file.
+    expect(f.github.calls.read).toHaveLength(4)
     expect(f.github.calls.head).toHaveLength(3)
     expect(f.github.calls.commit).toEqual([])
     expect((await read(f.store, key))!.sync!.pending).toEqual([])
@@ -1052,8 +1141,8 @@ test("a wrong repository, a public repository and a newer schema report on the f
       }
       if (variant === "schema") {
         expect(status.message).toBe("Unsupported shared-board format. Update the Kanban plugin on every computer. Nothing was published.")
-        // One read: the unsupported format is never retried as a read race.
-        expect(f.github.calls.read).toHaveLength(1)
+        // The index and the incompatible board file: the format is not retried as a read race.
+        expect(f.github.calls.read).toHaveLength(2)
       }
       // The first retry deadline is the normal 5-second backoff, not a fast loop.
       const reads = f.github.calls.read.length, heads = f.github.calls.head.length, repos = f.github.calls.repo.length

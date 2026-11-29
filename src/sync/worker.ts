@@ -3,6 +3,7 @@ import * as storage from "../server-store"
 import { bindingKey, commitId, syncIdentifier, targetKey, type BoundSyncConfig, type SyncConfig } from "./config"
 import { GitHubError, publish, validateRemote, type GitHubTransport, type RemoteValue } from "./github"
 import { IdentityError, type IdentityStore } from "./identity"
+import { layoutTransport } from "./layout-remote"
 import { equal } from "./projection"
 import { SettingsError } from "./settings-store"
 import { OFF_STATUS, type SyncStatus } from "./status"
@@ -83,6 +84,9 @@ export function startWorker(deps: WorkerDependencies, after: Promise<void> = Pro
   let started = false, sleeping = false
   const idleWaiters = new Set<() => void>()
   let verified: { target: string; expires: number } | undefined
+  // The default branch is a fact of the verified repository; every layout read
+  // and write refuses a non-default branch.
+  let defaultBranch: string | undefined
   let remote: RemoteValue | undefined
   let headEtag: string | undefined, docEtag: string | undefined
   // GitHub's x-poll-interval is a floor for the next idle check.
@@ -172,7 +176,12 @@ export function startWorker(deps: WorkerDependencies, after: Promise<void> = Pro
       if (metadata.id !== repo.id) throw new GitHubError("unsafe")
       if (!metadata.private) throw new GitHubError("private")
       verified = { target, expires: deps.now() + VERIFY_FOR }
+      defaultBranch = metadata.defaultBranch
     }
+    // Every read and write below goes through the multi-project layout: the
+    // project's file is resolved from `boards/index.json` at the exact head, and
+    // a write commits the index and the board file together.
+    const layout = layoutTransport({ transport: deps.transport, repo, branch, projectId: boardId, legacyPath: path, defaultBranch })
 
     type Observed = { head: string; unchanged: boolean }
     /** One read of the branch head and, when it moved, of the document at that exact commit. */
@@ -203,8 +212,8 @@ export function startWorker(deps: WorkerDependencies, after: Promise<void> = Pro
       }
       if (!remote || remote.commit !== head) {
         let downloaded: { text: string; commit: string; blob: string } | undefined
-        if (remote && docEtag && deps.transport.probeDocument) {
-          const probe = await verifyRemote(deps.transport.probeDocument(repo, branch, path, head, docEtag))
+        if (remote && docEtag && layout.probeDocument) {
+          const probe = await verifyRemote(layout.probeDocument(repo, branch, path, head, docEtag))
           alive()
           if (probe.pollAfterMs) pollFloor = Math.max(pollFloor, deps.now() + probe.pollAfterMs)
           if (probe.notModified) {
@@ -216,7 +225,7 @@ export function startWorker(deps: WorkerDependencies, after: Promise<void> = Pro
           }
         }
         if (!downloaded && (!remote || remote.commit !== head)) {
-          downloaded = await verifyRemote(deps.transport.read(repo, branch, path, head))
+          downloaded = await verifyRemote(layout.read(repo, branch, path, head))
           alive()
           docEtag = undefined
         }
@@ -315,7 +324,7 @@ export function startWorker(deps: WorkerDependencies, after: Promise<void> = Pro
       try {
         result = await publish({ commit: async (ref, request) => {
           await checkSettings(config)
-          return deps.transport.commit(ref, request)
+          return layout.commit(ref, request)
         } }, effective, pending.slice(0, PUBLISH_BATCH), remote)
       } catch (error) {
         if (!(error instanceof GitHubError) || !["conflict", "timeout", "unknown"].includes(error.code)) throw error
@@ -423,7 +432,8 @@ export function startWorker(deps: WorkerDependencies, after: Promise<void> = Pro
       const typed = error instanceof SettingsError || error instanceof Attention || error instanceof storage.MissingReplicaIdentity ||
         error instanceof storage.ReplicaReconciliationRequired || error instanceof IdentityError
       const attention = typed ||
-        github && ["auth", "missing", "private", "unsafe", "schema", "rate_limit", "receipt_window_full"].includes(error.code)
+        github && ["auth", "missing", "private", "unsafe", "schema", "rate_limit", "receipt_window_full", "legacy_layout",
+          "not_default_branch"].includes(error.code)
       const message = github ? new GitHubError(error.code).message :
         typed ? error.message : "Kanban sync could not check the saved board."
       // Settings errors must not shorten a GitHub rate limit already in force.

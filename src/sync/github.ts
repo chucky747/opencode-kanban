@@ -196,6 +196,8 @@ const messages = {
   schema: "Unsupported shared-board format. Update the Kanban plugin on every computer. Nothing was published.",
   receipt_window_full: "The shared board’s receipt window is full. Nothing was published; queued edits are still saved locally.",
   conflict: "The GitHub branch moved. Read the latest board before retrying.",
+  legacy_layout: "This repository still uses the old one-file-per-branch layout. Migrate it explicitly before syncing.",
+  not_default_branch: "Every Kanban board must live on the repository's default branch. Nothing was changed.",
   unknown: "The GitHub request failed.",
 } as const
 export class GitHubError extends Error {
@@ -254,17 +256,32 @@ const runGh: CommandRunner = (argv, input) => new Promise((resolve, reject) => {
 })
 
 type RepoRef = SyncConfig["repo"]
-type CommitRequest = { branch: string; expectedHead: string; path: string; text: string; message: string }
+/** One file in an atomic commit. A board plus its index are written together or not at all. */
+export type FileChange = { path: string; text: string }
+export type CommitRequest = {
+  branch: string
+  expectedHead: string
+  message: string
+} & (
+  | { path: string; text: string; files?: never }
+  | { files: readonly FileChange[]; path?: never; text?: never }
+)
+export const MAX_COMMIT_FILES = 64
+export const MAX_COMMIT_BYTES = 8 * 1024 * 1024
 export type RemoteValue = { value: RemoteDocument; commit: string }
 /** A conditional REST answer. `notModified` means GitHub replied 304: no body, no decode. */
 export type ConditionalPoll<T> =
   | { notModified: true; pollAfterMs?: number }
   | { notModified: false; value: T; etag?: string; pollAfterMs?: number }
+/** One entry of a repository directory listing. Only files and directories are exposed. */
+export type DirectoryEntry = { path: string; type: "file" | "dir" }
 export interface GitHubTransport {
   locate?(name: string): Promise<{ repo: RepoRef; defaultBranch: string }>
   repo(ref: RepoRef): Promise<{ id: string; private: boolean; defaultBranch: string }>
   head(ref: RepoRef, branch: string): Promise<string | null>
   read(ref: RepoRef, branch: string, path: string, atCommit?: string): Promise<{ text: string; commit: string; blob: string }>
+  /** A directory listing at an exact commit. Read-only and optional; used by verify/status only. */
+  list?(ref: RepoRef, branch: string, path: string, atCommit?: string): Promise<{ entries: DirectoryEntry[]; commit: string }>
   proveAbsent?(ref: RepoRef, path: string, commit: string): Promise<void>
   commit(ref: RepoRef, request: CommitRequest): Promise<{ head: string }>
   check(ref: RepoRef): Promise<{ connected: boolean; private: boolean; account: string; writeAccess: "verified" | "unverified" }>
@@ -483,6 +500,33 @@ export function createGitHubTransport(run: CommandRunner = runGh, now: () => num
       if (entry.type !== "file" || entry.path !== path || entry.size !== size || entry.sha !== blob) return fail("unsafe")
       return { text, commit, blob }
     },
+    async list(ref, branch, path, atCommit) {
+      if (!safeBranch(branch) || !safePath(path) || atCommit !== undefined && !oid(atCommit)) return fail("unsafe")
+      const { endpoint } = await verified(ref)
+      const commit = atCommit ?? await branchHead(endpoint, branch)
+      let body: string
+      try {
+        body = await api(`${endpoint}/contents/${segments(path)}?ref=${commit}`, ["-H", "Accept: application/vnd.github.object+json"])
+      } catch (error) {
+        // A missing directory is an empty listing; an inaccessible repository is not.
+        if (error instanceof GitHubError && error.code === "missing") return { entries: [], commit }
+        throw error
+      }
+      let value: unknown
+      try { value = JSON.parse(body) } catch { return fail("unsafe") }
+      if (!Array.isArray(value)) return fail("unsafe")
+      const entries: DirectoryEntry[] = []
+      for (const item of value) {
+        if (!object(item) || !str(item.path) || !str(item.type)) return fail("unsafe")
+        if (!item.path.startsWith(`${path}/`)) return fail("unsafe")
+        const name = item.path.slice(path.length + 1)
+        if (!name || name.includes("/") || !safePath(item.path)) return fail("unsafe")
+        // Symlinks and submodules are not board files and are never followed.
+        if (item.type !== "file" && item.type !== "dir") continue
+        entries.push({ path: item.path, type: item.type })
+      }
+      return { entries, commit }
+    },
     async proveAbsent(ref, path, commit) {
       if (!safePath(path) || !oid(commit)) return fail("unsafe")
       const { endpoint } = await verified(ref)
@@ -503,12 +547,24 @@ export function createGitHubTransport(run: CommandRunner = runGh, now: () => num
       return fail("unsafe")
     },
     async commit(ref, request) {
-      const { branch, expectedHead, path, text, message } = request
-      if (!safeBranch(branch) || !safePath(path) || !oid(expectedHead) || !safeRefPart(message) ||
-          Buffer.byteLength(text) > MAX_REMOTE_BYTES) return fail("unsafe")
+      const { branch, expectedHead, message } = request
+      const files: readonly FileChange[] = request.files ?? [{ path: request.path, text: request.text }]
+      if (!safeBranch(branch) || !oid(expectedHead) || !safeRefPart(message) ||
+          files.length < 1 || files.length > MAX_COMMIT_FILES ||
+          new Set(files.map((file) => file.path)).size !== files.length ||
+          files.some((file) => !safePath(file.path) || Buffer.byteLength(file.text) > MAX_REMOTE_BYTES) ||
+          files.reduce((size, file) => size + Buffer.byteLength(file.text), 0) > MAX_COMMIT_BYTES) {
+        return fail("unsafe")
+      }
       try { if (!equal(message, cleanValue(message))) return fail("unsafe") } catch { return fail("unsafe") }
-      const doc = parseObject(text)
-      if (!identifier(doc.boardId) || "error" in validateRemote(text, { boardId: doc.boardId })) return fail("unsafe")
+      // A single document is the old wire format; it must pass the full document rules
+      // here as well. A multi-file commit is validated by its codec (for example the
+      // board library) and only its transport-level shape is checked here.
+      const documents = files.map((file): ObjectValue => parseObject(file.text))
+      if (!request.files) {
+        const doc = documents[0]!
+        if (!identifier(doc.boardId) || "error" in validateRemote(files[0]!.text, { boardId: doc.boardId })) return fail("unsafe")
+      }
       const { nodeId } = await verified(ref)
       if (!safeRefPart(nodeId) || !/^[a-z0-9_=-]+$/i.test(nodeId)) return fail("unsafe")
       const graphql = async (request: unknown) => parseObject(await api("graphql", ["--method", "POST", "--input", "-"], JSON.stringify(request)))
@@ -528,7 +584,10 @@ export function createGitHubTransport(run: CommandRunner = runGh, now: () => num
         query: CREATE,
         variables: { input: {
           branch: { id: target.id }, expectedHeadOid: expectedHead,
-          message: { headline: message }, fileChanges: { additions: [{ path, contents: Buffer.from(text).toString("base64") }] },
+          message: { headline: message },
+          fileChanges: { additions: files.map((file) => ({
+            path: file.path, contents: Buffer.from(file.text).toString("base64"),
+          })) },
         } },
       })
       const mutation = object(response.data) ? response.data.createCommitOnBranch : undefined

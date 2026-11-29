@@ -25,6 +25,7 @@ node scripts/design-check.mjs      # token / icon / pointer / uppercase / portab
 | `src/paths.test.ts` | Portable path expansion for the server half |
 | `src/sync.test.ts` | Cross-window sync: delivery to other windows, key and own-echo filtering, unsubscribe, a missing channel |
 | `src/sync/*.test.ts` | Shared-board storage, fresh replica IDs, unsent-only Undo, atomic column order, path screening, and scripted GitHub transport faults without a live repository |
+| `src/sync/github.test.ts`, `tests/multi_project_layout.test.ts` | One atomic commit with several file additions, slug allocation and collision suffixes, index consistency, a three-project round trip, rename and explicit slug migration, version/head conflict refusal, and old-layout detection plus explicit migration |
 | `src/ui/responsive.test.ts` | Panel-width breakpoints for ~400px (stacked) and ~790px (wide) containers, the 560px board-stack boundary, the 1008px/four-column wide-board minimum, and invalid/unmeasured widths |
 | `tests/gui_smoke.test.mjs` | Headless smoke of the **built** bundle in happy-dom with a stub host and in-memory RPC. It checks registration, core board edits and navigation, session linking, one-time migration, live updates and the missing-server state, plus resizing the same mounted panel from 400px to 790px and back: header actions, every view tab, search/filter/group controls and a multi-digit Inbox label stay reachable, and a long card title stays wrapped in the shared header. It also resizes 320 -> 500 -> 790 -> 1200px: the board stacks full-width columns below 560px, keeps all four statuses and swimlane groups reachable, wraps long column and card labels, restores the horizontal `repeat(4, minmax(240px, 1fr))` grid, and keeps the wide list at `width: 100%` with a `1008px` minimum so the long card cannot inflate it |
 
@@ -40,6 +41,26 @@ headless measurement.
 **Current verified state (2026-11-28, after the duplicate-id pass):** the component suite is 282 pass / 0 fail with
 1,890 assertions, the built-GUI smoke file has 26 passing tests (`node --test tests/gui_smoke.test.mjs`), and
 `node scripts/design-check.mjs` reports 0 problems.
+
+## Multi-project layout
+
+`tests/multi_project_layout.test.ts` drives `src/sync/library.ts` against an in-memory repository that enforces the
+same contract as the GitHub transport: `head`/`read` at an exact commit, and a `commit` that refuses a stale
+`expectedHead`. No network, credential, clock or real repository is used.
+
+| Check | What it pins |
+|---|---|
+| three-project round trip | `boards/veyra-core.json`, `boards/agent-office.json` and the collision suffix `boards/veyra-core-2.json` are created, renamed and published, then read back |
+| default branch | a library pointed at a feature branch is refused when the caller supplies the repository's default branch |
+| slug collision | the first project keeps the plain slug; later identical slugs get `-2`, `-3`; no file is overwritten |
+| index consistency | duplicate IDs, names or files, a bad file path and a bad timestamp are refused; `verify()` reads every listed board |
+| rename | the slug and file stay; index name and `projectName` change together; a duplicate name is refused |
+| conflict rule | a stale document version and a branch head that moved during the write both report `version_conflict`; the newer board is unchanged |
+| migration | an old `board.json` on the configured branch reports `legacy_layout` and writes nothing; `migrateLegacy` copies it once and leaves the old branch alone |
+
+`src/sync/github.test.ts` adds one transport test: a two-file commit sends both additions in one
+`createCommitOnBranch` mutation, and duplicate paths, an unsafe path, non-JSON contents or an empty set are refused
+before any request.
 
 ## Duplicate project ids for one directory
 

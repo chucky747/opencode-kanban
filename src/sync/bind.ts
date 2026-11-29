@@ -1,6 +1,7 @@
 import { encodeBoard, emptyBoard } from "../model"
 import { commitId, repoName, targetKey, validateConfig, type SyncConfig } from "./config"
 import { DEFAULT_REMOTE_PATH, encodeRemote, GitHubError, MAX_REMOTE_BYTES, validateRemote, type GitHubTransport } from "./github"
+import { layoutTransport } from "./layout-remote"
 import { cleanValue, equal, projectBoard } from "./projection"
 import type { WorkerStore } from "./worker"
 
@@ -13,6 +14,8 @@ type Dependencies = {
   changed: (version: number) => void
   makeBoardId: () => string
   projectKey?: string
+  /** Display name used when a Seed has to register this project in the shared index. */
+  projectName?: string
   checkout?: string
 }
 const error = (message: string): never => { throw new Error(message) }
@@ -29,11 +32,17 @@ export function bindingActions(deps: Dependencies) {
     const head = await transport.head(repo, branch)
     if (!head) throw new GitHubError("missing")
     if (!commitId(head)) throw new GitHubError("unsafe")
+    // Every board lives on the default branch. The metadata read is the only
+    // place that can tell us the default branch is something else.
+    const metadata = await transport.repo(repo)
+    if (metadata.id !== repo.id) throw new GitHubError("unsafe")
+    const layout = layoutTransport({ transport, repo, branch, projectId: config.boardId, legacyPath: path,
+      defaultBranch: metadata.defaultBranch })
     let remote
     let downloaded
-    try { downloaded = await transport.read(repo, branch, path, head) } catch (error) {
-      if (!missing(error) || !transport.proveAbsent) throw error
-      await transport.proveAbsent(repo, path, head)
+    try { downloaded = await layout.read(repo, branch, path, head) } catch (error) {
+      if (!missing(error) || !layout.proveAbsent) throw error
+      await layout.proveAbsent(repo, path, head)
     }
     if (downloaded) {
       if (downloaded.commit !== head || Buffer.byteLength(downloaded.text) > MAX_REMOTE_BYTES) throw new GitHubError("unsafe")
@@ -98,9 +107,15 @@ export function bindingActions(deps: Dependencies) {
   }
 
   type Setup = { checkout?: string; expectedVersion: number }
+  const layoutName = () => deps.projectName ?? deps.projectKey ?? "Project"
   async function seed(config: SyncConfig, head: string, board: ReturnType<typeof projectBoard>["board"],
     setup: Setup, sameSettings: () => Promise<void>) {
-    const result = await transport.commit(config.repo, {
+    const metadata = await transport.repo(config.repo)
+    // A Seed is the one write allowed to register a project: it is the explicit
+    // owner action, and it carries the display name the index needs.
+    const layout = layoutTransport({ transport, repo: config.repo, branch: config.branch, projectId: config.boardId,
+      name: layoutName(), legacyPath: config.path, defaultBranch: metadata.defaultBranch })
+    const result = await layout.commit(config.repo, {
       branch: config.branch, path: config.path, expectedHead: head,
       text: encodeRemote(config.boardId, board, {}, []), message: "Seed Kanban board",
     })

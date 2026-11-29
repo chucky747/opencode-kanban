@@ -63,10 +63,18 @@ export function identityStore(projectKey: string, home = syncHome()): IdentitySt
       }
       // Publish the complete file without replacing another process's first identity.
       await tempWrite(value, async (temp) => {
-        try { await link(temp, file) } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-          existing = await read()
-          if (!existing || used.has(existing.replicaId) && existing.replicaId !== boundId) throw new IdentityError()
+        for (let attempt = 0; ; attempt++) {
+          try { await link(temp, file); return } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code ?? ""
+            if (code === "EEXIST") {
+              existing = await read()
+              if (!existing || used.has(existing.replicaId) && existing.replicaId !== boundId) throw new IdentityError()
+              return
+            }
+            // A scanner can briefly hold the destination open on Windows.
+            if (process.platform !== "win32" || attempt >= 3 || !["EPERM", "EBUSY", "EACCES"].includes(code)) throw error
+            await delay(10 * (attempt + 1))
+          }
         }
       })
       return existing ?? value

@@ -30,6 +30,15 @@ const syncStatus = S.Struct({
   pending: S.Int, conflicts: S.Int, message: S.optionalKey(S.String),
 })
 const statusResult = { input: standard(S.Struct(session)), output: standard(S.Struct({ ...project, status: syncStatus })), errors }
+const layoutProjects = S.Array(S.Struct({ id: S.String, name: S.String, file: S.String, present: S.Boolean }))
+const layoutView = S.Struct({
+  branch: S.String, head: S.NullOr(S.String),
+  index: S.Struct({ present: S.Boolean, projects: S.Int, archived: S.Int, retired: S.Int }),
+  registered: S.Boolean, file: S.NullOr(S.String),
+  projects: layoutProjects,
+  archived: S.Array(S.Struct({ id: S.String, name: S.String, file: S.String, archive: S.String, present: S.Boolean })),
+  unregistered: S.NullOr(S.Array(S.String)), legacy: S.Boolean, problems: S.Array(S.String),
+})
 const diagnoseOutput = standard(S.Struct({
   chat: S.Struct({ projectID: S.String, directory: S.String }),
   plugin: S.Struct({ projectID: S.String, directory: S.String }),
@@ -74,6 +83,11 @@ export const KanbanRpc = Rpc.define({
       errors,
     },
     syncStatus: statusResult,
+    syncLayout: {
+      input: standard(S.Struct(session)),
+      output: standard(S.Struct({ ...project, layout: layoutView })),
+      errors,
+    },
     syncNow: statusResult,
     syncReload: statusResult,
     syncInfo: {

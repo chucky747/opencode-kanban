@@ -1,5 +1,31 @@
 # Handoff
 
+## 2026-11-29: multi-project sync layout — one repo, one file per project
+
+The shared-board design changed from one `board.json` per branch to one repository with `boards/index.json` and
+`boards/<slug>.json` per project on the default branch. Implemented and tested locally; **nothing was pushed**.
+
+- **Rules.** Slugs are lowercase, hyphenated and stable; collisions get `-2`, `-3`, never an overwrite; a rename keeps
+  the slug and only an explicit `migrateSlug` moves the file. Deletion archives to `boards/archive/`. A write carries
+  the branch head and the document `version`; either mismatch refuses with `version_conflict` and nothing is
+  overwritten. Index plus board are one atomic commit. An old per-branch `board.json` is reported as `legacy_layout`
+  and only `migrateLegacy` copies it; the old branch is left untouched.
+- **Files.** `src/sync/layout.ts` (pure rules), `src/sync/library.ts` (codec and repository operations),
+  `GitHubTransport.commit` now takes 1–64 file additions, `tests/multi_project_layout.test.ts` (11 tests),
+  one new transport test. `docs/ARCHITECTURE.md` and `docs/TESTING.md` document it.
+- **State.** `bun test` 302 pass / 0 fail / 2,078 assertions / 24 files, exit 0 (was 289 / 1,948 / 23).
+  `bun run typecheck` exit 0. `bun run build` exit 0. In that run `bun run verify` exited 1 only at the design check.
+- **Design check.** `node scripts/design-check.mjs` reported two runtime-assumption findings in `setup.md` (lines 10, 55):
+  the guide named the package manager as though it were always installed. That file is untracked and belongs to the
+  concurrent plugin README/setup workstream, which owns it. The workstream fixed it to probe the runtime with
+  `npx --yes bun` and keep Bun optional; the check now exits 0. No finding named a file changed here.
+- **Open.** The worker and bind flow still publish the single-file document; switching them to `BoardFile` and index
+  registration is the next card. No live GitHub call or credential was used, so the private-repository round trip is
+  unverified for the new layout.
+
+**Next:** Build decides whether to fix `setup.md` (owner: the README/setup agent) and schedules the worker wiring for
+`boardLibrary`. Evidence: [ws-kanban-multi-project-sync-20261129](docs/planning/operations/ws-kanban-multi-project-sync-20261129.md).
+
 ## 2026-11-29: ownership check read the session id off the wrong level
 
 The main-process owner check took `id` from the top level of `GET /api/session/<id>`, but the host returns

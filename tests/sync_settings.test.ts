@@ -10,6 +10,7 @@ import { read, write, type StoredBoard } from "../src/server-store"
 import { bindingActions } from "../src/sync/bind"
 import { validateConfig, type SyncConfig } from "../src/sync/config"
 import { encodeRemote, GitHubError, type GitHubTransport } from "../src/sync/github"
+import { addProject, emptyIndex, encodeIndex, INDEX_PATH, parseIndex } from "../src/sync/layout"
 import { projectBoard } from "../src/sync/projection"
 import { MAX_BACKUP_BYTES, readConfigFile } from "../src/sync/settings-store"
 import { workerStore } from "../src/sync/worker"
@@ -81,8 +82,13 @@ test("Desktop main confines writes, verifies project scope and refuses to replac
 
 const cardBoard = (title: string) => createCard(emptyBoard(), { title }, defaultEnv("Fixture")).board
 function fixture(settings: SyncConfig | undefined, remote: boolean, failure?: "read" | "commit") {
+  const projectId = config().boardId
+  const projectName = "Project"
+  const boardPath = "boards/project.json"
+  const stamp = "1970-01-01T00:00:00.000Z"
   let value: StoredBoard | undefined
   let head = firstHead
+  const files = new Map<string, string>()
   const calls: { reads: string[]; commits: string[]; backups: { doc: string; version: number }[]; writes: number } =
     { reads: [], commits: [], backups: [], writes: 0 }
   const store = {
@@ -90,28 +96,43 @@ function fixture(settings: SyncConfig | undefined, remote: boolean, failure?: "r
     set: async (_: string, next: StoredBoard) => { value = structuredClone(next); calls.writes++ },
   }
   const source = projectBoard(cardBoard("Remote card")).board
-  let remoteText = encodeRemote(config().boardId, source, {}, [])
+  const wire = JSON.parse(encodeRemote(projectId, source, {}, [])) as { updatedAt: string }
+  const created = addProject(emptyIndex(stamp), { id: projectId, name: projectName }, stamp)
+  if ("error" in created) throw new Error(created.error)
+  if (remote) {
+    files.set(INDEX_PATH, encodeIndex(created.index))
+    files.set(boardPath, JSON.stringify({ schema: 2, projectId, projectName, version: 1, updatedAt: wire.updatedAt,
+      boardId: projectId, board: source, accepted: {}, conflicts: [] }))
+  }
   const transport: GitHubTransport = {
     async check() { return { connected: true, private: true, account: "fixture", writeAccess: "verified" } },
     async locate() { return { repo: config().repo, defaultBranch: "main" } },
-    async repo() { throw new Error("Unexpected repo request") },
+    async repo() { return { id: "123", private: true, defaultBranch: "main" } },
     async assertDescendant() { throw new Error("Unexpected ancestry request") },
     async head() { return head },
-    async read(_repo, _branch, _path, at) {
+    async read(_repo, _branch, path, at) {
       calls.reads.push(at!)
       if (failure === "read") throw new GitHubError("timeout")
-      if (!remote) throw new GitHubError("missing")
-      return { text: remoteText, commit: head, blob: "fixture" }
+      const text = files.get(path)
+      if (text === undefined) throw new GitHubError("missing")
+      return { text, commit: head, blob: "fixture" }
     },
-    async proveAbsent(_repo, _path, at) { expect(at).toBe(firstHead); expect(remote).toBe(false) },
+    async proveAbsent(_repo, path, at) {
+      expect(at).toBe(firstHead)
+      expect(path).toBe(INDEX_PATH)
+      expect(files.has(INDEX_PATH)).toBe(false)
+    },
     async commit(_repo, request) {
       expect(calls.backups).toHaveLength(1)
-      expect(request).toMatchObject({ branch: "main", path: "board.json" })
+      // The wired path writes the layout in one atomic multi-file commit; a
+      // single `path`/`text` request is the old shape and never reaches here.
+      expect(request.files).toBeDefined()
+      expect(request.path).toBeUndefined()
       calls.commits.push(request.expectedHead)
       if (failure === "commit") throw new GitHubError("conflict")
-      expect(request.text).toContain("Local card")
-      remote = true
-      remoteText = request.text
+      for (const file of request.files!) files.set(file.path, file.text)
+      const board = request.files!.find((file) => file.path === boardPath)
+      expect(board?.text).toContain("Local card")
       head = secondHead
       return { head: secondHead }
     },
@@ -124,7 +145,7 @@ function fixture(settings: SyncConfig | undefined, remote: boolean, failure?: "r
     makeBoardId: () => config().boardId, changed: () => {},
     backup: async (doc, version) => { calls.backups.push({ doc, version }); return "fixture.json" },
   })
-  return { actions, calls, value: () => read(store, scope.projectID),
+  return { actions, calls, files, value: () => read(store, scope.projectID), boardPath,
     local: (title: string) => write(store, scope.projectID, cardBoard(title), 0) }
 }
 
@@ -132,10 +153,20 @@ test("preview is read-only and a Seed commits once against the backed-up head", 
   const f = fixture(config("seed"), false)
   const local = await f.local("Local card")
   expect(await f.actions.preview()).toMatchObject({ remotePresent: false, local: { cards: 1, comments: 0 }, quarantine: 0 })
-  expect(f.calls).toEqual({ reads: [firstHead], commits: [], backups: [], writes: 1 })
+  // The layout read checks `boards/index.json`, then the old path to prove this
+  // is not a legacy repository. Two reads at the same head, no write.
+  expect(f.calls).toEqual({ reads: [firstHead, firstHead], commits: [], backups: [], writes: 1 })
   await f.actions.bind()
   expect(f.calls.commits).toEqual([firstHead])
   expect(f.calls.backups).toEqual([{ doc: local.doc, version: local.version }])
+  // The Seed registered this project: the index entry and the board document
+  // carry the same board ID, so the worker resolves one specific file.
+  const index = parseIndex(f.files.get(INDEX_PATH)!)
+  if ("error" in index) throw new Error(index.error)
+  expect(index.value.projects).toEqual([{ id: config().boardId, name: "Project", file: f.boardPath }])
+  expect(JSON.parse(f.files.get(f.boardPath)!)).toMatchObject({
+    boardId: config().boardId, projectId: config().boardId, projectName: "Project", version: 1,
+  })
   const bound = await f.value()
   expect(bound).toMatchObject({ doc: local.doc, version: local.version, sync: { receipt: { head: secondHead }, pending: [] } })
   const id = bound?.sync?.config?.replica.id
@@ -164,7 +195,8 @@ test("Join uses the exact head, requires owner approval for replacement, and nev
   const f = fixture({ ...config(), approval: { head: firstHead, version: 1 } }, true)
   const local = await f.local("Local card")
   await f.actions.bind()
-  expect(f.calls.reads).toEqual([firstHead])
+  // The index and the project's board file, both read at the exact head.
+  expect(f.calls.reads).toEqual([firstHead, firstHead])
   expect(f.calls.commits).toEqual([])
   expect(f.calls.backups).toEqual([{ doc: local.doc, version: 1 }])
   expect(await f.value()).toMatchObject({ board: { cards: [{ title: "Remote card" }] }, sync: { receipt: { head: firstHead } } })

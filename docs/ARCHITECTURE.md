@@ -282,6 +282,45 @@ in `GET /api/plugin`, then previewed and bound; the joining profile ended `conne
   scripted replies. Repeat the checks with the installed helper and the exact approved private target before
   any real board data is sent.
 
+### Multi-project repository layout
+
+The shared repository holds every project on one branch instead of one `board.json` per branch.
+
+- `boards/index.json` is the only directory a reader consults. It is `{ schema: 2, updatedAt, projects,
+  archived, retired }`. Each project entry is `{ id, name, file }`, so a reader resolves by project ID or by name
+  without guessing. `archived` keeps `{ id, name, file, archive, archivedAt }`; `retired` lists files a slug
+  migration left behind.
+- `boards/<slug>.json` holds one project. The slug is lowercase, hyphenated and derived from the project name;
+  accents are folded and anything else becomes `-`. Empty or symbol-only names become `project`. `index` and
+  `archive` are reserved, so a project named Index gets `index-2`.
+- **Collisions never overwrite.** The first project keeps the plain slug; later ones get `-2`, `-3`, … Archived
+  and retired slugs stay taken, so an old link can never resolve to a different project.
+- **Renames keep the slug.** `rename` updates the index name and the board document's `projectName` in one commit
+  and leaves the file where it is. Only an explicit `migrateSlug` moves a file; the old file is left in place and
+  added to `retired`.
+- **Each file is schema 2** and carries `projectId`, `projectName`, `version` (the publish revision),
+  `updatedAt`, `boardId`, `board`, `accepted` and `conflicts`. The shareable part is exactly the old wire document,
+  so every existing document, receipt and conflict check still applies.
+- **Deletion archives.** `archive` copies the board to `boards/archive/<slug>-<stamp>.json` and moves the index
+  entry to `archived`; the original file and its Git history stay. Deleting instead would destroy the shared task
+  history that the repository exists for, and Git history is not a reader's recovery path. An archived ID cannot
+  be registered again; a new project with the same name gets the next slug.
+- **Conflict rule: refuse.** Every write carries the branch head it read (`expectedHead`, enforced by GitHub's
+  `createCommitOnBranch`) and the document `version`. If either moved, the write throws `version_conflict`,
+  nothing is overwritten, and the codec re-reads. There is no blind last-writer-wins. Index plus board are one
+  atomic commit, so a reader never sees an index entry whose file is missing.
+- **Migration is explicit.** A branch that still holds the old `board.json` is reported as `legacy_layout` on
+  read; the library never imports or overwrites it. `migrateLegacy` copies the old document to the new layout on
+  the target branch, leaves the old branch untouched, and is idempotent.
+- **Credentials.** The library uses the existing `GitHubTransport`, so the `gh` sign-in and the optional
+  `OPENCODE_KANBAN_GITHUB_TOKEN` path are unchanged. No token is written to the repository.
+
+`src/sync/layout.ts` holds the pure slug/index rules. `src/sync/library.ts` holds the codec and the repository
+operations (`create`, `read`, `publish`, `rename`, `migrateSlug`, `archive`, `migrateLegacy`, `verify`). A caller that
+supplies the repository's default branch is refused if it names any other branch. `GitHubTransport.commit` accepts up
+to 64 file additions in one atomic commit. The worker and binding flow still publish the single-file document until
+they are switched to the library; nothing in an unconnected board changes.
+
 ### Agent lookup storage parity
 
 Historical investigation (2026-11-23), before the server-owned board migration above:

@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto"
 import { watchFile, unwatchFile, type Stats } from "node:fs"
 import { dirname } from "node:path"
+import { emptyBoard } from "../model"
 import type { ServerStore } from "../server-store"
 import { bindingActions } from "./bind"
 import { targetKey, validateConfig } from "./config"
 import { configFile, syncHome } from "./paths"
 import { identityStore } from "./identity"
+import { layoutStatus } from "./layout-remote"
+import { boardLibrary } from "./library"
+import { projectBoard } from "./projection"
 import { backupBoard, readConfigFile } from "./settings-store"
 import { createGitHubTransport } from "./github"
 import { registerWorker } from "./registry"
@@ -38,8 +42,25 @@ export function setupProjectSync(projectKey: string, store: ServerStore,
   if (!overrides.sleep) watchFile(file, { interval: 1_000, persistent: false }, onSettingsChanged)
   const actions = bindingActions({
     transport, store: local, readConfig, changed: callbacks.changed, checkout, makeBoardId: randomUUID, projectKey,
+    projectName: projectKey,
     backup: overrides.backup ?? ((doc, version) => backupBoard(dirname(file), doc, version)),
   })
+  /** The layout operations, on the same verified repository and default branch as the worker. */
+  const shared = async () => {
+    const config = await readConfig()
+    if (!config) throw new Error("Save owner settings for this project before managing the shared layout.")
+    const settings = validateConfig(config)
+    const metadata = await transport.repo(settings.repo)
+    return {
+      settings, metadata,
+      library: boardLibrary({ transport, repo: settings.repo, branch: settings.branch, defaultBranch: metadata.defaultBranch,
+        legacyPath: settings.path }),
+    }
+  }
+  const layoutBoard = async () => {
+    const current = await local.inspect()
+    return projectBoard(current?.board ?? emptyBoard(), checkout).board
+  }
   return {
     ...worker,
     async info() {
@@ -53,6 +74,37 @@ export function setupProjectSync(projectKey: string, store: ServerStore,
     async disconnect() {
       if (await readConfig()) throw new Error("Remove this connection in local owner settings first.")
       worker.reload()
+    },
+    /** Register this project in the shared index and write its first board file in one commit. */
+    async register(name?: string) {
+      const { settings, library } = await shared()
+      // The index project ID and the board document's board ID are one value:
+      // it is the identity every read and write resolves through.
+      return library.create({ project: { id: settings.boardId, name: (name ?? projectKey).trim() || projectKey },
+        board: await layoutBoard(), boardId: settings.boardId })
+    },
+    async rename(name: string) {
+      const { settings, library } = await shared()
+      return library.rename(settings.boardId, name)
+    },
+    async archive() {
+      const { settings, library } = await shared()
+      return library.archive(settings.boardId)
+    },
+    /** Explicit migration of a legacy one-file-per-branch board; never automatic. */
+    async migrateLegacy(input: { branch?: string; path?: string } = {}) {
+      const { settings, library } = await shared()
+      return library.migrateLegacy({ project: { id: settings.boardId, name: projectKey }, boardId: settings.boardId,
+        branch: input.branch ?? settings.branch, ...(input.path && { path: input.path }) })
+    },
+    /** Read-only verify/status: which projects have files and which are unregistered. */
+    async layout() {
+      const config = await readConfig()
+      if (!config) throw new Error("Save owner settings for this project before checking the shared layout.")
+      const settings = validateConfig(config)
+      const metadata = await transport.repo(settings.repo)
+      return layoutStatus({ transport, repo: settings.repo, branch: settings.branch, projectId: settings.boardId,
+        legacyPath: settings.path, defaultBranch: metadata.defaultBranch })
     },
     release() {
       if (!overrides.sleep) unwatchFile(file, onSettingsChanged)

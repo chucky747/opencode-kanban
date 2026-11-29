@@ -495,3 +495,62 @@ test("the 2,000th receipt is retained and the next publish refuses without compa
   expect(validateRemote(JSON.stringify({ ...original.value, accepted: { "replica-a": { ...recent, floor: 0 } } }), { boardId }))
     .toEqual({ error: "schema" })
 })
+
+test("a multi-file commit puts every addition in one atomic mutation and refuses a malformed set", async () => {
+  const index = JSON.stringify({ schema: 2, updatedAt: now, projects: [], archived: [], retired: [] })
+  const boardFile = JSON.stringify({ schema: 2, projectId: "project-a", projectName: "Alpha", version: 1,
+    updatedAt: now, boardId, board: valid(encodeRemote(boardId, projectBoard(emptyBoard()).board, {}, [], now)).board,
+    accepted: {}, conflicts: [] })
+  const s = script([[endpoint, metadata()], ["graphql", lookup(first)], ["graphql", (argv, input) => {
+    expect(argv).toContain("POST")
+    const request = JSON.parse(input!)
+    expect(request.variables.input.fileChanges.additions.map((addition: { path: string }) => addition.path))
+      .toEqual(["boards/index.json", "boards/alpha.json"])
+    const decoded = request.variables.input.fileChanges.additions.map((addition: { contents: string }) =>
+      JSON.parse(Buffer.from(addition.contents, "base64").toString()))
+    expect(decoded[0]).toEqual(JSON.parse(index))
+    expect(decoded[1]).toEqual(JSON.parse(boardFile))
+    return success
+  }]])
+  const result = await s.transport.commit(repo, { branch, expectedHead: first, message: "Create board",
+    files: [{ path: "boards/index.json", text: index }, { path: "boards/alpha.json", text: boardFile }] })
+  expect(result).toEqual({ head: second })
+  s.done()
+  for (const files of [
+    [{ path: "boards/index.json", text: index }, { path: "boards/index.json", text: index }],
+    [{ path: "../escape.json", text: index }],
+    [{ path: "boards/alpha.json", text: "not json" }],
+    [],
+  ]) {
+    await errorCode(script([]).transport.commit(repo, { branch, expectedHead: first, message: "Bad", files }), "unsafe")
+  }
+})
+
+test("a directory listing is read at an exact commit and only files and directories cross it", async () => {
+  const listing = `${endpoint}/contents/boards?ref=${first}`
+  const s = script([["repos/owner/private-board", metadata()], [listing, json([
+    { type: "file", path: "boards/index.json", size: 4, sha: "a" },
+    { type: "dir", path: "boards/archive", size: 0, sha: "b" },
+    { type: "file", path: "boards/alpha.json", size: 4, sha: "c" },
+    { type: "symlink", path: "boards/link.json", size: 0, sha: "d" },
+  ])]])
+  expect(await s.transport.list!(repo, branch, "boards", first)).toEqual({ commit: first, entries: [
+    { path: "boards/index.json", type: "file" },
+    { path: "boards/archive", type: "dir" },
+    { path: "boards/alpha.json", type: "file" },
+  ] })
+  s.done()
+
+  // A missing directory is an empty listing; a malformed one is unsafe.
+  const missing = script([["repos/owner/private-board", metadata()], [listing, json({ message: "Not Found" }, 404)]])
+  expect(await missing.transport.list!(repo, branch, "boards", first)).toEqual({ entries: [], commit: first })
+  missing.done()
+  const malformed = script([["repos/owner/private-board", metadata()], [listing, json({ not: "an array" })]])
+  await errorCode(malformed.transport.list!(repo, branch, "boards", first), "unsafe")
+  malformed.done()
+  const nested = script([["repos/owner/private-board", metadata()], [listing, json([
+    { type: "file", path: "boards/deep/alpha.json", size: 4, sha: "a" },
+  ])]])
+  await errorCode(nested.transport.list!(repo, branch, "boards", first), "unsafe")
+  nested.done()
+})
