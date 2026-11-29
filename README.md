@@ -1,4 +1,18 @@
-# opencode-kanban
+<p align="center">
+  <img src="assets/splice.png" width="224" height="224" alt="Splice, the house mascot: an ink-drawn cyborg with a cable braid and red accents">
+</p>
+
+<h1 align="center">opencode-kanban</h1>
+
+<p align="center">A per-project kanban board in the OpenCode Desktop side panel.</p>
+
+<p align="center">
+  <a href="#installation">Installation</a> ·
+  <a href="setup.md">Setup guide</a> ·
+  <a href="#documentation">Documentation</a>
+</p>
+
+---
 
 A kanban board for each project, in the OpenCode Desktop side panel. It is a port of the task board from
 the Veyra (formerly Ingenium) dashboard, rewritten for the OpenCode plugin host. See
@@ -47,9 +61,17 @@ feature-by-feature record.
 - The server half of this plugin must be loaded on the OpenCode server that owns the session. If it is
   unavailable, the panel reports that instead of writing a separate local board.
 
-## Install
+## Installation
 
-Add the plugin to the `plugins` array of your OpenCode config (`opencode.json` or `opencode.jsonc`):
+**Let your assistant handle setup.** Copy this prompt into a coding assistant
+with repository and terminal access; it is not a shell command:
+
+```text
+Read plugins/kanban/setup.md and the checkout's AGENTS.md when it has one: inspect the paths and config, dry-run first, respect my current settings and existing permissions, leave the optional Swarm integration off unless I choose it, then run the verification command and show me the result.
+```
+
+**Prefer the terminal?** Add the plugin to the `plugins` array of your OpenCode
+config (`opencode.json` or `opencode.jsonc`):
 
 ```jsonc
 {
@@ -209,3 +231,25 @@ With Swarm active, **Project** switches between boards grouped by server, and
 links to that chat and shows its live status. To open another project's board,
 that project needs an existing session and its server needs the Kanban plugin.
 Without Swarm, the normal per-project board works without these controls.
+
+## Documentation
+
+- [Setup guide](setup.md) — prerequisites, dry run, applied changes, rollback and verification.
+- [Architecture](docs/ARCHITECTURE.md) — server storage, sync lifecycle and project resolution.
+- [Parity](docs/PARITY.md) — the feature-by-feature record against the Veyra board.
+- [Porting](docs/PORTING.md) — what was carried over and what was deliberately not.
+- [Testing](docs/TESTING.md) — unit, GUI and isolated-host checks.
+
+## You stay in control
+
+Cards are ordinary project data on your own server; nothing is sent to another
+service. Moving a card always offers Undo, and a non-owner or isolated Desktop
+profile is read-only with the reason named. Swarm controls appear only when
+Swarm is installed, and the board keeps working without it.
+
+<p align="center">
+  <sub>Logo: <code>assets/splice.png</code> from
+  <a href="https://github.com/jtmb/computer-use">jtmb/computer-use</a>
+  (<a href="https://raw.githubusercontent.com/jtmb/computer-use/main/assets/splice.png">source</a>, MIT);
+  448×448 (56 KB) — 2× the 224×224 display size — a high-quality downscale of the 1024×1024 original.</sub>
+</p>
