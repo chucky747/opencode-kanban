@@ -2,9 +2,9 @@ import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import { INVERSE_LINK } from "../board"
 import { BOARD_VERSION, FIELD_TYPES, ISSUE_TYPES, PRIORITIES } from "../model"
-import { applyOps, type Conflict, type PendingOp } from "./changes"
+import { applyOps, stripMoveNameSnapshotsFromOp, type Conflict, type PendingOp } from "./changes"
 import { syncIdentifier, validateConfig, type BoundSyncConfig, type SyncConfig } from "./config"
-import { cleanValue, equal, order, projectBoard, stableStringify, type SharedBoard } from "./projection"
+import { cleanValue, equal, order, projectBoard, stableStringify, stripMoveNameSnapshots, type SharedBoard } from "./projection"
 import { addAccepted, isAccepted, MAX_ACCEPTED_IDS, operationId, type Accepted } from "./receipts"
 
 export const MAX_REMOTE_BYTES = 2 * 1024 * 1024
@@ -33,6 +33,34 @@ const nonempty = (v: unknown): v is string => str(v) && v.length > 0
 const nullable = (v: unknown) => v === null || nonempty(v)
 const validUnicode = (v: string) => !/[\uD800-\uDFFF]/u.test(v)
 const identifier = (v: unknown): v is string => str(v) && /^[a-z0-9][a-z0-9_-]{7,127}$/i.test(v)
+
+function stripMoveNamesFromUnknown(value: unknown): unknown {
+  if (!object(value) || value.type !== "moved" || !object(value.payload)) return value
+  const payload = { ...value.payload }
+  delete payload.fromName
+  delete payload.toName
+  return { ...value, payload }
+}
+
+export function normalizeRemoteMoveNames(document: unknown): unknown {
+  if (!object(document)) return document
+  const next = { ...document }
+  if (object(next.board)) {
+    const board = { ...next.board }
+    if (Array.isArray(board.activity)) board.activity = board.activity.map(stripMoveNamesFromUnknown)
+    next.board = board
+  }
+  if (Array.isArray(next.conflicts)) {
+    next.conflicts = next.conflicts.map((input) => {
+      if (!object(input) || !object(input.entity) || input.entity.kind !== "activity") return input
+      const conflict = { ...input }
+      if (Object.hasOwn(conflict, "kept")) conflict.kept = stripMoveNamesFromUnknown(conflict.kept)
+      if (Object.hasOwn(conflict, "attempted")) conflict.attempted = stripMoveNamesFromUnknown(conflict.attempted)
+      return conflict
+    })
+  }
+  return next
+}
 const stamp = (v: unknown): v is string =>
   str(v) && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(v) &&
   Number.isFinite(Date.parse(v)) && new Date(v).toISOString() === v
@@ -158,11 +186,16 @@ export function validateRemote(bytes: string | Uint8Array, expected: { boardId: 
     if (object(doc.accepted) && Object.values(doc.accepted).some((r) => object(r) && Object.hasOwn(r, "floor"))) {
       return { error: "schema" }
     }
-    if (!exact(doc, "schema boardId board accepted conflicts updatedAt") || !identifier(doc.boardId) || !stamp(doc.updatedAt) ||
-        !safeTree(doc) || !validAccepted(doc.accepted) ||
-        !validConflicts(doc.conflicts) || !equal(doc, cleanValue(doc)) || !validBoard(doc.board)) return { error: "unsafe" }
-    return { value: { schema: 2, boardId: doc.boardId, board: orderedBoard(doc.board),
-      accepted: doc.accepted, conflicts: doc.conflicts, updatedAt: doc.updatedAt } }
+    const candidate = normalizeRemoteMoveNames(doc)
+    if (!object(candidate)) return { error: "unsafe" }
+    const normalized = candidate
+    if (!exact(normalized, "schema boardId board accepted conflicts updatedAt") ||
+        !identifier(normalized.boardId) || !stamp(normalized.updatedAt) ||
+        !safeTree(normalized) || !validAccepted(normalized.accepted) ||
+        !validConflicts(normalized.conflicts) || !equal(normalized, cleanValue(normalized)) ||
+        !validBoard(normalized.board)) return { error: "unsafe" }
+    return { value: { schema: 2, boardId: normalized.boardId, board: orderedBoard(normalized.board),
+      accepted: normalized.accepted, conflicts: normalized.conflicts, updatedAt: normalized.updatedAt } }
   } catch { return { error: "unsafe" } }
 }
 
@@ -170,17 +203,23 @@ export function validateRemote(bytes: string | Uint8Array, expected: { boardId: 
 export function encodeRemote(boardId: string, board: SharedBoard, accepted: Accepted,
   conflicts: readonly Conflict[], updatedAt?: string): string {
   try {
-    if (!safeTree(board) || !safeTree(accepted) || !safeTree(conflicts)) throw new GitHubError("unsafe")
+    const sharedBoard = { ...board, activity: board.activity.map(stripMoveNameSnapshots) }
+    const sharedConflicts = conflicts.map((conflict) => conflict.entity.kind === "activity" ? {
+      ...conflict,
+      kept: stripMoveNamesFromUnknown(conflict.kept),
+      attempted: stripMoveNamesFromUnknown(conflict.attempted),
+    } : conflict)
+    if (!safeTree(sharedBoard) || !safeTree(accepted) || !safeTree(sharedConflicts)) throw new GitHubError("unsafe")
     let latest = EPOCH
     if (updatedAt === undefined) {
       const take = (at: unknown) => { if (stamp(at) && at > latest) latest = at }
-      for (const card of board.cards) { take(card.createdAt); take(card.updatedAt); take(card.completedAt) }
-      for (const comment of board.comments) { take(comment.createdAt); take(comment.editedAt) }
-      for (const a of board.activity) take(a.at)
-      for (const c of conflicts) take(c.createdAt)
+      for (const card of sharedBoard.cards) { take(card.createdAt); take(card.updatedAt); take(card.completedAt) }
+      for (const comment of sharedBoard.comments) { take(comment.createdAt); take(comment.editedAt) }
+      for (const a of sharedBoard.activity) take(a.at)
+      for (const c of sharedConflicts) take(c.createdAt)
     }
-    const text = stableStringify({ schema: 2, boardId, board: orderedBoard(board), accepted,
-      conflicts: conflicts.slice(-MAX_REMOTE_CONFLICTS), updatedAt: updatedAt ?? latest })
+    const text = stableStringify({ schema: 2, boardId, board: orderedBoard(sharedBoard), accepted,
+      conflicts: sharedConflicts.slice(-MAX_REMOTE_CONFLICTS), updatedAt: updatedAt ?? latest })
     if ("error" in validateRemote(text, { boardId })) throw new GitHubError("unsafe")
     return text
   } catch { throw new GitHubError("unsafe") }
@@ -548,7 +587,7 @@ export function createGitHubTransport(run: CommandRunner = runGh, now: () => num
     },
     async commit(ref, request) {
       const { branch, expectedHead, message } = request
-      const files: readonly FileChange[] = request.files ?? [{ path: request.path, text: request.text }]
+      let files: readonly FileChange[] = request.files ?? [{ path: request.path, text: request.text }]
       if (!safeBranch(branch) || !oid(expectedHead) || !safeRefPart(message) ||
           files.length < 1 || files.length > MAX_COMMIT_FILES ||
           new Set(files.map((file) => file.path)).size !== files.length ||
@@ -563,7 +602,12 @@ export function createGitHubTransport(run: CommandRunner = runGh, now: () => num
       const documents = files.map((file): ObjectValue => parseObject(file.text))
       if (!request.files) {
         const doc = documents[0]!
-        if (!identifier(doc.boardId) || "error" in validateRemote(files[0]!.text, { boardId: doc.boardId })) return fail("unsafe")
+        if (!identifier(doc.boardId)) return fail("unsafe")
+        const checked = validateRemote(files[0]!.text, { boardId: doc.boardId })
+        if ("error" in checked) return fail("unsafe")
+        const normalizedText = stableStringify(checked.value)
+        if ("error" in validateRemote(normalizedText, { boardId: doc.boardId })) return fail("unsafe")
+        files = [{ ...files[0]!, text: normalizedText }]
       }
       const { nodeId } = await verified(ref)
       if (!safeRefPart(nodeId) || !/^[a-z0-9_=-]+$/i.test(nodeId)) return fail("unsafe")
@@ -633,7 +677,7 @@ export async function publish(transport: Pick<GitHubTransport, "commit">, config
   const base = validateRemote(stableDocument(value), { boardId })
   if ("error" in base) return fail("unsafe")
   const queue = new Map<string, PendingOp>()
-  for (const op of pending) {
+  for (const op of pending.map(stripMoveNameSnapshotsFromOp)) {
     const parsed = operationId(op.id)
     if (parsed?.replicaId !== replica.id || parsed.seq !== op.seq) return fail("unsafe")
     if (isAccepted(base.value.accepted, op.id)) continue

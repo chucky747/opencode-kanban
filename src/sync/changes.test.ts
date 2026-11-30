@@ -3,6 +3,7 @@ import { addComment, addFieldDef, addLink, assertParent, createCard, deleteCard,
   moveCard, moveColumn, removeFieldDef, toggleReaction, updateCard, type Env } from "../board"
 import { emptyBoard, type Board } from "../model"
 import { applyOps, diffBoards, reapplyChange, type PendingOp } from "./changes"
+import { encodeRemote, validateRemote } from "./github"
 import { projectBoard } from "./projection"
 
 const env = (actor: string, now: string): Env => {
@@ -36,6 +37,45 @@ describe("typed sync changes", () => {
     expect(projectBoard(pulled.board).fingerprint).toEqual(projectBoard(accepted.board).fingerprint)
     expect(accepted.board.cards.find((c) => c.id === a)).toMatchObject({ title: "Fast title", description: "Slow notes", spentMinutes: 4 })
     expect(accepted.board.cards).toHaveLength(5)
+  })
+
+  test("strips round-one move names on queue replay, export, and remote validation", () => {
+    const { board, a } = fixture()
+    const queue = pending(board, moveCard(board, a, "review", undefined, fast()), fast())
+    const moveOp = queue.find((op) => op.kind === "activity.append" && op.after.type === "moved")
+    expect(moveOp).toBeDefined()
+    if (!moveOp || moveOp.kind !== "activity.append") throw new Error("Move activity operation is missing.")
+    moveOp.after = {
+      ...moveOp.after,
+      payload: { ...moveOp.after.payload, fromName: "Todo", toName: "Review" },
+    }
+
+    const replayed = applyOps(shared(board), queue)
+    expect(replayed.conflicts).toEqual([])
+    const replayedMove = replayed.board.activity.find((entry) => entry.id === moveOp.after.id)!
+    expect(replayedMove.payload).toEqual({ from: "todo", to: "review" })
+
+    const withRoundOneNames = {
+      ...replayed.board,
+      activity: replayed.board.activity.map((entry) => entry.id === replayedMove.id
+        ? { ...entry, payload: { ...entry.payload, fromName: "Todo", toName: "Review" } }
+        : entry),
+    }
+    const text = encodeRemote("board-proof", withRoundOneNames, {}, [])
+    const exported = JSON.parse(text) as {
+      board: { activity: { id: string; type: string; payload: Record<string, unknown> }[] }
+    }
+    const exportedMove = exported.board.activity.find((entry) => entry.id === replayedMove.id)!
+    expect(exportedMove.payload).toEqual({ from: "todo", to: "review" })
+
+    const legacy = JSON.parse(text) as typeof exported
+    const legacyMove = legacy.board.activity.find((entry) => entry.id === replayedMove.id)!
+    legacyMove.payload = { ...legacyMove.payload, fromName: "Todo", toName: "Review" }
+    const validated = validateRemote(JSON.stringify(legacy), { boardId: "board-proof" })
+    expect(validated).toHaveProperty("value")
+    if ("error" in validated) throw new Error(validated.error)
+    expect(validated.value.board.activity.find((entry) => entry.id === replayedMove.id)?.payload)
+      .toEqual({ from: "todo", to: "review" })
   })
 
   test("same-field keeps first accepted, records both values, and never replays a confirmed conflict", () => {

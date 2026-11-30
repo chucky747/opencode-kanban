@@ -21,7 +21,7 @@
 import { randomUUID } from "node:crypto"
 import { emptyBoard } from "../model"
 import { validateConfig, type SyncConfig } from "./config"
-import { GitHubError, validateRemote, type CommitRequest, type GitHubTransport } from "./github"
+import { GitHubError, normalizeRemoteMoveNames, validateRemote, type CommitRequest, type GitHubTransport } from "./github"
 import {
   ARCHIVE_DIR, BOARD_DIR, INDEX_PATH, addProject, archiveProject, archivedById, emptyIndex, encodeIndex, entryById, fileFor, isoStamp,
   migrateEntrySlug, parseIndex, renameProject, slugFromFile, takenSlugs, type ArchivedEntry, type BoardIndex,
@@ -107,6 +107,7 @@ export function validateBoardFile(bytes: string | Uint8Array, expected: { projec
   try {
     doc = JSON.parse(typeof bytes === "string" ? bytes : new TextDecoder("utf-8", { fatal: true }).decode(bytes))
   } catch { return { error: "corrupt" } }
+  doc = normalizeRemoteMoveNames(doc)
   if (!object(doc) || !exact(doc, FILE_KEYS)) return { error: "corrupt" }
   if (doc.schema !== 2) return { error: "schema" }
   if (doc.projectId !== expected.projectId) return { error: "project" }
@@ -220,7 +221,7 @@ export function boardLibrary(deps: LibraryDependencies) {
     if ("error" in parsed) throw new BoardLibraryError(parsed.error === "project" || parsed.error === "version"
       ? "inconsistent" : "board_invalid")
     if (parsed.value.projectName !== entry.name) throw new BoardLibraryError("inconsistent")
-    return { file: parsed.value, text }
+    return { file: parsed.value, text: stableStringify(parsed.value) }
   }
 
   async function write(files: { path: string; text: string }[], at: string, message: string): Promise<string> {

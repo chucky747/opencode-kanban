@@ -1,6 +1,7 @@
 import { assertParent, BoardError, CHOICE_TYPES, INVERSE_LINK, parseFormula, validateField } from "../board"
 import { FIELD_TYPES, ISSUE_TYPES, PRIORITIES, type Activity, type Column, type CustomFieldDef, type Link } from "../model"
-import { cardFields, cleanValue, equal, fingerprint, order, SuspectedSecret, type EntityKind, type SharedBoard, type SharedCard, type SharedComment } from "./projection"
+import { cardFields, cleanValue, equal, fingerprint, order, stripMoveNameSnapshots, SuspectedSecret,
+  type EntityKind, type SharedBoard, type SharedCard, type SharedComment } from "./projection"
 
 type CardField = typeof cardFields[number]
 type Position = Pick<SharedCard, "columnId" | "rank" | "completedAt"> & { index: number }
@@ -35,6 +36,11 @@ export type PendingOp = Change & { id: string; seq: number; actor: string; creat
 export type Conflict = {
   id: string; opId: string; entity: { kind: EntityKind; id: string }; field: string;
   kept: unknown; attempted: unknown; reason: string; actor: string; createdAt: string
+}
+
+/** Remove local move-name snapshots before any queue screening or replay. */
+export function stripMoveNameSnapshotsFromOp(op: PendingOp): PendingOp {
+  return op.kind === "activity.append" ? { ...op, after: stripMoveNameSnapshots(op.after) } : op
 }
 
 const columnFields = ["name", "wipLimit", "done"] as const
@@ -452,7 +458,7 @@ export function applyOps(board: SharedBoard, ops: readonly PendingOp[], seen: It
   for (const input of ops) {
     if (visited.has(input.id)) continue
     visited.add(input.id)
-    const op = structuredClone(input)
+    const op = stripMoveNameSnapshotsFromOp(structuredClone(input))
     try {
       try {
         if (!equal(op, cleanValue(op))) fail("This operation includes local-only data.")

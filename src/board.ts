@@ -171,13 +171,18 @@ const FIELD_LABEL: Record<string, string> = {
 }
 
 export function describeActivity(board: Board, entry: Activity): string {
-  const name = (id: unknown) => (typeof id === "string" ? (findColumn(board, id)?.name ?? id) : "")
+  const movedColumn = (snapshot: unknown, id: unknown) => {
+    const columnId = typeof id === "string" ? id : undefined
+    const columnName = typeof snapshot === "string" ? snapshot : columnId ? findColumn(board, columnId)?.name : undefined
+    if (columnName && columnId) return `${columnName} (${columnId})`
+    return columnName ?? columnId ?? "unknown column"
+  }
   const p = entry.payload
   switch (entry.type) {
     case "created":
       return `${entry.actor} created the card`
     case "moved":
-      return `${entry.actor} moved it from ${name(p.from)} to ${name(p.to)}`
+      return `${entry.actor} moved it from ${movedColumn(p.fromName, p.from)} to ${movedColumn(p.toName, p.to)}`
     case "edited":
       return `${entry.actor} edited ${Array.isArray(p.fields) ? p.fields.map((f) => FIELD_LABEL[String(f)] ?? String(f)).join(", ") : "the card"}`
     case "commented":
@@ -330,7 +335,13 @@ export function moveCard(board: Board, id: string, columnId: string, index: numb
     const done = isDoneColumn(next, columnId)
     target.completedAt = done ? (target.completedAt ?? env.now()) : null
     target.updatedAt = env.now()
-    log(next, env, id, "moved", { from, to: columnId })
+    const fromName = findColumn(next, from)?.name
+    const toName = findColumn(next, columnId)?.name
+    log(next, env, id, "moved", {
+      from, to: columnId,
+      ...(fromName !== undefined && { fromName }),
+      ...(toName !== undefined && { toName }),
+    })
   }
   void card
   return next

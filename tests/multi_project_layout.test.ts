@@ -317,6 +317,33 @@ describe("multi-project layout", () => {
     expect(validateBoardFile(stableStringify({ ...created.file, projectName: "Renamed" }), { projectId: "project-a" }))
       .toMatchObject({ value: { projectName: "Renamed" } })
   })
+
+  test("library read strips move-name snapshots before screening but still rejects unrelated unsafe data", async () => {
+    const repository = fakeRepository()
+    const lib = library(repository)
+    const created = await lib.create({ project: { id: "project-a", name: "Alpha" }, board: boardWith(["One"]) })
+    const card = created.file.board.cards[0]!
+    const oldFormat = JSON.parse(repository.read(branch, created.entry.file)!)
+    oldFormat.board.activity.push({
+      id: "legacy-move", cardId: card.id, actor: "Tester", type: "moved",
+      payload: {
+        from: card.columnId, to: card.columnId, fromName: `ghp_${"z".repeat(36)}`,
+        toName: "/home/fixture/private.txt",
+      },
+      at: now,
+    })
+    repository.seed(branch, created.entry.file, JSON.stringify(oldFormat))
+
+    const read = await lib.read("project-a")
+    expect(read.file.board.activity.find((entry) => entry.id === "legacy-move")?.payload)
+      .toEqual({ from: card.columnId, to: card.columnId })
+    expect(read.text).not.toContain("fromName")
+    expect(read.text).not.toContain("toName")
+
+    oldFormat.board.activity.at(-1)!.payload.extra = `ghp_${"z".repeat(36)}`
+    repository.seed(branch, created.entry.file, JSON.stringify(oldFormat))
+    expect(await code(lib.read("project-a"))).toBe("board_invalid")
+  })
 })
 
 describe("pure layout rules", () => {

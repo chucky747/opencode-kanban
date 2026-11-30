@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { addComment, addFieldDef, createCard, linkSession, type Env } from "../board"
+import { addComment, addFieldDef, createCard, linkSession, moveCard, type Env } from "../board"
 import { emptyBoard } from "../model"
 import { safeConflict } from "./changes"
 import { encodeRemote, validateRemote } from "./github"
@@ -33,6 +33,26 @@ test("projection shares business data and activity, never shared-session, notifi
   expect(stableStringify(result)).not.toContain("_SENTINEL")
   expect(result.fingerprint).toMatch(/^[a-f0-9]{64}$/)
   expect(projectBoard({ ...board, activity: [...board.activity].reverse() }).fingerprint).toBe(result.fingerprint)
+})
+
+test("projection keeps the legacy shared move shape for mixed-version validators", () => {
+  const clock = env()
+  const created = createCard(emptyBoard(), { title: "Move history" }, clock)
+  const moved = moveCard(created.board, created.card.id, "review", undefined, clock)
+  const shared = projectBoard(moved).board
+  const move = shared.activity.find((entry) => entry.type === "moved")!
+  const sourceWithoutLocalNames = {
+    ...moved,
+    activity: moved.activity.map((entry) => entry.type === "moved"
+      ? { ...entry, payload: { from: entry.payload.from, to: entry.payload.to } } : entry),
+  }
+  // The previous schema-2 projector allowlisted only these IDs; old validators compare this exact projection.
+  expect(move.payload).toEqual({ from: "todo", to: "review" })
+  expect(move.payload).not.toHaveProperty("fromName")
+  expect(move.payload).not.toHaveProperty("toName")
+  expect(shared).toEqual(projectBoard(sourceWithoutLocalNames).board)
+  expect(validateRemote(encodeRemote("board-proof", shared, {}, [], clock.now()), { boardId: "board-proof" }))
+    .toHaveProperty("value")
 })
 
 test("publication scrubs raw and encoded machine paths in URL queries but keeps ordinary text, routes and URLs", () => {

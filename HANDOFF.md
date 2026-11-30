@@ -1,5 +1,77 @@
 # Handoff
 
+## 2026-11-30 round-4 review follow-up: normalize move names before screening and writing
+
+The read-only round-3 inventory found a saved, unpaused binding for board `veyracore20261127` in
+`jtmb/kanban-board-sync`, but the worker needs attention because that branch still uses the old one-file layout.
+At that snapshot, 692 operations were pending; 8 queued move operations across four cards and 15 local move-history
+rows across six cards contained `fromName` or `toName`. The shared `main:board.json` had 0 such moves, including in
+move-shaped conflict records. No remote writes were made.
+
+Round 4 fixes two remaining boundaries:
+
+- The old single-file commit path now uploads the canonical serialized bytes of the normalized, validated document,
+  rather than the original input.
+- Queued move-name fields are removed before queue safety screening and replay. Library board files are normalized
+  before exact-shape and secret/path checks; the library read returns normalized text. Other unsafe fields still fail.
+- Tests pin the exact uploaded bytes, name-only recovery through publish and library read, and rejection of an
+  unrelated secret in each boundary.
+
+The shared format remains version 2; `from` and `to` stay intact. Final checks passed:
+
+- `npx --yes bun run verify` from `plugins/kanban`: exit 0; build 46 modules / 184.03 kB, 324 tests / 0 failures /
+  2,231 assertions across 26 files, typecheck clean, design check 0 problems.
+- `node plugins/scripts/check-plugin-portability.mjs kanban` from the repository root: exit 0, 1 plugin checked,
+  0 findings.
+- `node scripts/check-docs-links.mjs` from the repository root: exit 0, 267 files and 636 relative links checked.
+
+The full command output is in
+[`artifacts/temp/move-columns-round4.log`](artifacts/temp/move-columns-round4.log). The focused regression tests also
+passed before the full run. The component's exact `npx --yes bun test` command first hit the known legacy saved-identity
+failure (323 pass / 1 fail); an immediate repeat passed all 324 tests / 2,231 assertions. The memory helper reports the
+move-compatibility claims active; its one new `source-changed` warning is for the final test-file type correction,
+which was checked again by the full run. Nine source-change warnings on other component notes were already present.
+
+**Open / next actions.**
+
+- Build: the component's test script exists, but `.opencode/framework.json` still declares
+  `lanes.plugins.test: null` and `verify: null`; there is no `.opencode/project.json` repository check. Add reviewed
+  lane and repository commands after this review; this lane does not edit `.opencode/**`.
+- Delivery gate: `delivery_check` did not pass because the repository-wide `artifacts/temp` measurement is
+  48,488,385,161 bytes (45.16 GiB), above the 21,474,836,480-byte (20 GiB) policy ceiling, with 434,112 files.
+  Its ownership cache assigns this session 0 directories and 0 leases. The root scratch owner/Build must inspect the
+  policy dry-run and reclaim eligible out-of-lane scratch; this lane did not sweep other sessions' artifacts.
+- Memory: the updated reviewed note is applied; its spent proposal remains in per-user state because the edit tool
+  returned `Permission denied: edit`. No shell workaround was attempted.
+
+The uncited first- and third-round logs were removed. Second-round evidence remains linked in the historical section.
+The removed files' byte sizes were not recorded before deletion.
+
+No remote write, commit, reload, restart, or worktree was used.
+
+## 2026-11-30 review follow-up: move history remains compatible with schema 2
+
+The first move-history implementation projected name snapshots into the shared schema-2 board. That would fail older
+validators' exact-projection check. The fix keeps `fromName` and `toName` local; shared documents continue to contain
+only the established `from` and `to` IDs. `kanban.get` returns exact IDs (only names are clipped), and GUI history
+still shows `Name (id)` using local snapshots or a legacy fallback. The GUI bundle was rebuilt and contains the new
+history formatter. Existing boards are not migrated; no service reload or restart was performed.
+
+**Memory.** Reviewed helper proposal was applied as `move-activity-sync-compatibility`; the post-apply `check`
+reported the new claims active with no findings. It also reported the nine pre-existing source-changed warnings on
+other notes. The task draft under `artifacts/temp` was removed. The spent proposal remains in per-user memory state
+because deletion through the permitted edit tool was rejected; no shell workaround was attempted.
+
+**State.** `npx --yes bun test`: 320 pass / 0 fail / 2,196 expectations across 26 files; `npx --yes bun run typecheck`
+exit 0; `npx --yes bun run verify` exit 0; portability and docs-link checks exit 0. Full outputs and memory receipts:
+[move-columns-round2.log](artifacts/temp/move-columns-round2.log).
+
+**Open.** No code blocker. The task-owned proposal cleanup is blocked by the edit permission refusal at its per-user state
+path; see the proposal receipt in the verification log.
+
+**Next:** Parent/Build reviews the compatibility fix and handles the authorized proposal cleanup. No commit, reload or
+restart was performed.
+
 ## 2026-11-29: a second machine can choose which registered project to join
 
 A fresh draft preview with no configured board ID used to look for its own newly generated ID, find no entry, and

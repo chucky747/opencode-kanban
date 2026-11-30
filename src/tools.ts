@@ -54,6 +54,12 @@ const editable = {
 }
 const cardID = { cardID: str }
 const clip = (value: string, limit = 180) => value.length > limit ? `${value.slice(0, limit)}…` : value
+const moveActivity = (payload: Record<string, unknown>) => ({
+  ...(typeof payload.from === "string" && { from: payload.from }),
+  ...(typeof payload.to === "string" && { to: payload.to }),
+  ...(typeof payload.fromName === "string" && { fromName: clip(payload.fromName) }),
+  ...(typeof payload.toName === "string" && { toName: clip(payload.toName) }),
+})
 const offset = (value?: number) => Math.max(0, value ?? 0)
 const summary = (card: Card) => ({
   cardID: clip(card.id), title: clip(card.title), columnId: clip(card.columnId), assignee: clip(card.assignee),
@@ -120,7 +126,10 @@ export function boardTools(host: ToolHost, board: ServerBoard) {
             id: clip(c.id), parentId: c.parentId && clip(c.parentId), author: clip(c.author), body: clip(c.body, 1000), kind: c.kind, createdAt: clip(c.createdAt),
           })),
           links: links.slice(start, end).map((l) => ({ id: clip(l.id), linkedId: clip(l.linkedId), type: l.type })),
-          activity: activity.slice(start, end).map((a) => ({ id: clip(a.id), actor: clip(a.actor), type: a.type, at: clip(a.at) })),
+          activity: activity.slice(start, end).map((a) => ({
+            id: clip(a.id), actor: clip(a.actor), type: a.type, at: clip(a.at),
+            ...(a.type === "moved" && moveActivity(a.payload)),
+          })),
           nextOffset: Math.max(comments.length, links.length, activity.length) > end ? end : null,
         }
       }),

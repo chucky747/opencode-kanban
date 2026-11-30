@@ -5,8 +5,8 @@ import { emptyBoard } from "../model"
 import type { Conflict, PendingOp } from "./changes"
 import type { BoundSyncConfig } from "./config"
 import { acknowledgement, createGitHubTransport, encodeRemote, GitHubError, MAX_REMOTE_BYTES, publish, validateRemote,
-  type CommandRunner, type RemoteDocument, type RemoteValue } from "./github"
-import { fingerprint, projectBoard } from "./projection"
+  type CommandRunner, type GitHubTransport, type RemoteDocument, type RemoteValue } from "./github"
+import { fingerprint, projectBoard, stableStringify } from "./projection"
 
 const first = "a".repeat(40), second = "b".repeat(40)
 const now = "2026-11-27T10:00:00.000Z"
@@ -73,6 +73,17 @@ function fixture() {
     kind: "card.update", entityId: a.card.id, field: "title", before, after, updatedAt: now,
   })
   return { board, remote, text, op }
+}
+function namedMoveOp(remote: RemoteValue, extra: Record<string, unknown> = {}): PendingOp {
+  const card = remote.value.board.cards[0]!
+  const activityId = "move-activity"
+  return {
+    id: "replica-a:1", seq: 1, createdAt: now, actor: "Local", kind: "activity.append", entityId: activityId,
+    after: {
+      id: activityId, cardId: card.id, actor: "Local", type: "moved",
+      payload: { from: card.columnId, to: card.columnId, ...extra }, at: now,
+    },
+  }
 }
 function readSteps(at: string, text: string): Step[] {
   const sha = createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest("hex")
@@ -149,6 +160,58 @@ test("pins repo ID and exact head, checks raw file blob, and publishes one base6
   expect(result.nextDocument.board.cards[0]?.title).toBe("Accepted")
   expect(s.calls).toHaveLength(7)
   s.done()
+})
+
+test("single-file commit uploads exactly the normalized, validated bytes", async () => {
+  const { remote } = fixture()
+  const card = remote.value.board.cards[0]!
+  const legacy = structuredClone(remote.value)
+  legacy.board.activity.push({
+    id: "legacy-move", cardId: card.id, actor: "Local", type: "moved",
+    payload: { from: card.columnId, to: card.columnId, fromName: "Todo", toName: "In Progress" }, at: now,
+  })
+  const input = JSON.stringify(legacy)
+  const expected = valid(input)
+  const expectedBytes = stableStringify(expected)
+  const s = script([[endpoint, metadata()], ["graphql", lookup(first)], ["graphql", (argv, body) => {
+    expect(argv).toContain("POST")
+    const request = JSON.parse(body!)
+    const uploadedBytes = Buffer.from(request.variables.input.fileChanges.additions[0].contents, "base64").toString()
+    expect(uploadedBytes).toBe(expectedBytes)
+    expect(JSON.parse(uploadedBytes)).toEqual(expected)
+    expect(uploadedBytes).not.toContain("fromName")
+    expect(uploadedBytes).not.toContain("toName")
+    return success
+  }]])
+  expect(await s.transport.commit(repo, {
+    branch, expectedHead: first, path, text: input, message: "Update shared board",
+  })).toEqual({ head: second })
+  s.done()
+})
+
+test("publish strips move names before screening queued ops but rejects unrelated secrets", async () => {
+  const { remote } = fixture()
+  let uploaded = ""
+  let commits = 0
+  const transport: Pick<GitHubTransport, "commit"> = { async commit(_ref, request) {
+    commits++
+    uploaded = request.text ?? ""
+    return { head: second }
+  } }
+  const namesOnly = namedMoveOp(remote, { fromName: fakeToken, toName: "/home/fixture/private.txt" })
+  const result = await publish(transport, config, [namesOnly], remote)
+  expect(result).toMatchObject({ applied: ["replica-a:1"], conflicts: [], head: second })
+  expect(commits).toBe(1)
+  const published = valid(uploaded)
+  expect(published.board.activity.find((entry) => entry.id === "move-activity")?.payload).toEqual({
+    from: remote.value.board.cards[0]!.columnId, to: remote.value.board.cards[0]!.columnId,
+  })
+
+  commits = 0
+  await errorCode(publish(transport, config, [
+    namedMoveOp(remote, { fromName: fakeToken, toName: "/home/fixture/private.txt", extra: fakeToken }),
+  ], remote), "unsafe")
+  expect(commits).toBe(0)
 })
 
 test("conditional probes send If-None-Match, treat 304 as unchanged, and return the new ETag", async () => {

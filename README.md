@@ -117,6 +117,16 @@ Keyboard on a focused card: Enter opens it, Alt+Arrow moves it, and Space select
 | `kanban.comment` | Adds a `body`; `kind: "delivery"` marks a delivery comment. |
 | `kanban.move` | Moves a card by `cardID` to a `column` (name or ID), optionally at a zero-based `index`. |
 
+Move entries in `kanban.get` include the source and destination column IDs as `from` and `to`, plus `fromName` and
+`toName` snapshots. The card's Activity history shows each as `Name (id)` and uses the snapshots so later column
+renames do not rewrite the record; older entries without name snapshots still resolve their IDs against the current
+columns. The names stay local: shared schema-2 activity contains only the IDs, preserving compatibility with older
+installations. Sync also strips these optional name snapshots when it replays queued move activity, validates an
+incoming shared document, or exports a shared document; the source and destination IDs remain. This recovers move
+operations queued by the earlier implementation without changing the schema or requiring a board migration.
+Normalization happens before safety screening on queued operations and library reads. The single-file writer uploads
+the canonical bytes of the normalized, validated document, while other unsafe fields continue to be rejected.
+
 These are direct tools. OpenCode displays namespaced tool IDs with underscores (for example, `kanban_list`).
 Each call uses the calling session's project and checks its own permission. The title prefix before ` | ` (or the
 full title if there is no separator) is a display name, not proof of identity. To move into Review or Done, add a

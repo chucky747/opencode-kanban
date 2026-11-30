@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import * as B from "./board"
-import { emptyBoard, type Board } from "./model"
+import { emptyBoard, type Activity, type Board } from "./model"
 import { testEnv } from "./testkit"
 
 function seeded() {
@@ -134,7 +134,7 @@ describe("moves", () => {
     const { board, ids, env } = seeded()
     const next = B.moveCard(board, ids[0]!, "review", undefined, env)
     const moved = B.activityFor(next, ids[0]!).find((a) => a.type === "moved")!
-    expect(moved.payload).toEqual({ from: "todo", to: "review" })
+    expect(moved.payload).toEqual({ from: "todo", to: "review", fromName: "Todo", toName: "Review" })
   })
   test("move into a missing column fails", () => {
     const { board, ids, env } = seeded()
@@ -381,10 +381,23 @@ describe("activity and sessions", () => {
     const next = B.moveCard(board, ids[0]!, "review", undefined, env)
     const list = B.activityFor(next, ids[0]!)
     expect(list.map((a) => a.type)).toEqual(["moved", "created"])
-    expect(B.describeActivity(next, list[0]!)).toBe("me moved it from Todo to Review")
+    expect(B.describeActivity(next, list[0]!)).toBe("me moved it from Todo (todo) to Review (review)")
     const edited = B.updateCard(next, ids[0]!, { issueType: "story", dueDate: "2026-12-01" }, env)
     expect(B.describeActivity(edited, B.activityFor(edited, ids[0]!).find((a) => a.type === "edited")!)).toBe(
       "me edited type, due date",
+    )
+  })
+  test("move history keeps the names from the move and resolves legacy entries without name snapshots", () => {
+    const { board, ids, env } = seeded()
+    const moved = B.moveCard(board, ids[0]!, "review", undefined, env)
+    const entry = B.activityFor(moved, ids[0]!).find((a) => a.type === "moved")!
+    expect(B.describeActivity(B.updateColumn(moved, "review", { name: "Peer review" }), entry))
+      .toBe("me moved it from Todo (todo) to Review (review)")
+
+    const legacy: Activity = { ...entry, payload: { from: "todo", to: "review" } }
+    expect(B.describeActivity(moved, legacy)).toBe("me moved it from Todo (todo) to Review (review)")
+    expect(B.describeActivity(moved, { ...legacy, payload: {} })).toBe(
+      "me moved it from unknown column to unknown column",
     )
   })
   test("the session prompt is title then description", () => {

@@ -21,11 +21,12 @@ node scripts/design-check.mjs      # token / icon / pointer / uppercase / portab
 | `src/dnd.test.ts` | Drag threshold, drop index, drop resolution, swimlane index mapping, keyboard moves |
 | `src/parity.test.ts` | Hierarchy and cycle prevention, epic swimlane, timeline geometry and rows, quick find and highlighting, reactions, mentions, notifications |
 | `src/store.test.ts` | Load gating, serialize/decode round trip, an unreadable value is never overwritten, project keys, preferences |
-| `src/server-store.test.ts`, `src/tools.test.ts` | Server project isolation, optimistic revisions and events, one-time upload, session slug, permission assertions, delivery gating and tool/RPC registration |
+| `src/server-store.test.ts`, `src/tools.test.ts` | Server project isolation, optimistic revisions and events, one-time upload, session slug, permission assertions, delivery gating, tool/RPC registration, move-history details in `kanban.get`, legacy move rows without name snapshots, and exact distinct column IDs longer than 180 characters |
 | `src/paths.test.ts` | Portable path expansion for the server half |
 | `src/sync.test.ts` | Cross-window sync: delivery to other windows, key and own-echo filtering, unsubscribe, a missing channel |
-| `src/sync/*.test.ts` | Shared-board storage, fresh replica IDs, unsent-only Undo, atomic column order, path screening, and scripted GitHub transport faults without a live repository |
-| `src/sync/github.test.ts`, `tests/multi_project_layout.test.ts` | One atomic commit with several file additions, slug allocation and collision suffixes, index consistency, a three-project round trip, rename and explicit slug migration, version/head conflict refusal, and old-layout detection plus explicit migration |
+| `src/sync/*.test.ts` | Shared-board storage, fresh replica IDs, unsent-only Undo, atomic column order, path screening, mixed-version-compatible move activity shape, round-one named-move replay/export/validation recovery, and scripted GitHub transport faults without a live repository |
+| `src/sync/github.test.ts` | Single-file writes upload exactly the normalized validated document; queued move names are stripped before screening, while unrelated unsafe fields still fail |
+| `src/sync/github.test.ts`, `tests/multi_project_layout.test.ts` | One atomic commit with several file additions, slug allocation and collision suffixes, index consistency, a three-project round trip, rename and explicit slug migration, version/head conflict refusal, old-layout detection plus explicit migration, and library reads that normalize old move names before screening |
 | `tests/layout_wiring.test.ts` | The wired path end to end through the real server entry points: register, preview, bind, publish, rename and archive round trip; a stale head is refused and the peer's board survives; a version conflict refuses with every write carrying the head it read; a non-default branch is refused; a legacy board is reported and only migrated explicitly. Also asserts the old single-file publish is unreachable |
 | `src/ui/responsive.test.ts` | Panel-width breakpoints for ~400px (stacked) and ~790px (wide) containers, the 560px board-stack boundary, the 1008px/four-column wide-board minimum, and invalid/unmeasured widths |
 | `tests/gui_smoke.test.mjs` | Headless smoke of the **built** bundle in happy-dom with a stub host and in-memory RPC. It checks registration, core board edits and navigation, session linking, one-time migration, live updates and the missing-server state, plus resizing the same mounted panel from 400px to 790px and back: header actions, every view tab, search/filter/group controls and a multi-digit Inbox label stay reachable, and a long card title stays wrapped in the shared header. It also resizes 320 -> 500 -> 790 -> 1200px: the board stacks full-width columns below 560px, keeps all four statuses and swimlane groups reachable, wraps long column and card labels, restores the horizontal `repeat(4, minmax(240px, 1fr))` grid, and keeps the wide list at `width: 100%` with a `1008px` minimum so the long card cannot inflate it |
@@ -39,9 +40,9 @@ styles and reachable labels, not measured rectangles. Real geometry at the teste
 (step 4 below) because the global browser rule forbids launching Chrome, Edge or another user browser for a
 headless measurement.
 
-**Current verified state (2026-11-29, after the multi-project layout wiring pass):** `bun test` is 310 pass / 0 fail
-with 2,144 assertions across 25 files, which includes the built-GUI smoke file (28 tests on its own:
-`node --test tests/gui_smoke.test.mjs`), and `node scripts/design-check.mjs` reports 0 problems.
+**Current verified state (2026-11-30, after round-4 move-snapshot normalization):** `npx --yes bun run verify` exits 0;
+the build produces 46 modules, `bun test` reports 324 pass / 0 fail with 2,231 assertions across 26 files (including the
+built-GUI smoke file, 28 tests on its own), typecheck is clean, and `node scripts/design-check.mjs` reports 0 problems.
 
 ## Multi-project layout
 

@@ -13,6 +13,16 @@ export type EntityKind = "card" | "column" | "field" | "comment" | "link" | "act
 export type Quarantine = { entity: EntityKind; id: string; reason: "suspected secret" | "excluded dependency" }
 export const order = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0
 
+/** Round-one local snapshots must never survive replay into shared activity. */
+export function stripMoveNameSnapshots(activity: Activity): Activity {
+  if (activity.type !== "moved" ||
+      (!Object.hasOwn(activity.payload, "fromName") && !Object.hasOwn(activity.payload, "toName"))) return activity
+  const payload = { ...activity.payload }
+  delete payload.fromName
+  delete payload.toName
+  return { ...activity, payload }
+}
+
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical)
   if (value && typeof value === "object") {
@@ -223,7 +233,10 @@ function activity(a: Activity): Activity | undefined {
   let payload: Activity["payload"]
   switch (a.type) {
     case "created": payload = { column: string("column") }; break
-    case "moved": payload = { from: string("from"), to: string("to") }; break
+    case "moved": payload = {
+      ...(string("from") !== undefined && { from: string("from") }),
+      ...(string("to") !== undefined && { to: string("to") }),
+    }; break
     case "edited": payload = { fields: Array.isArray(p.fields) ? p.fields.filter((f) => typeof f === "string" && activityFields.has(f)) : [] }; break
     case "commented": payload = { comment: string("comment") }; break
     case "linked": case "unlinked": payload = { type: string("type"), card: string("card"), title: string("title") }; break

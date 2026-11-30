@@ -89,11 +89,62 @@ test("Review and Done require a marked delivery comment from the mover with a fi
   await run(comment.execute({ cardID, kind: "delivery", body: "See `src/server-store.ts`" }, worker))
   expect(await review()).toEqual({ cardID, change: "moved", columnId: "review" })
   await expect(run(move.execute({ cardID, column: "Done" }, { ...denied }))).rejects.toThrow("denied by host")
-  const data = await run<{ comments: { author: string; kind?: string }[]; activity: { actor: string; type: string }[] }>(get.execute({ cardID }, worker))
+  const data = await run<{
+    comments: { author: string; kind?: string }[]
+    activity: { actor: string; type: string; from?: string; to?: string; fromName?: string; toName?: string }[]
+  }>(get.execute({ cardID }, worker))
   expect(data.comments[0]).toMatchObject({ author: "kanban", kind: "delivery" })
-  expect(data.activity).toContainEqual(expect.objectContaining({ actor: "kanban", type: "moved" }))
+  expect(data.activity).toContainEqual(expect.objectContaining({
+    actor: "kanban", type: "moved", from: "todo", to: "review", fromName: "Todo", toName: "Review",
+  }))
   expect((await board.get("first")).cards[0]?.columnId).toBe("review")
   expect(await run(move.execute({ cardID, column: "done" }, worker))).toMatchObject({ columnId: "done" })
+})
+
+test("kanban.get returns legacy move activity without requiring name snapshots", async () => {
+  const { board, create, get } = fixture()
+  const { cardID } = await run<{ cardID: string }>(create.execute({ title: "Legacy activity" }, worker))
+  await board.edit({ projectID: "first", actor: "kanban" }, (data) => ({
+    board: {
+      ...data,
+      activity: [...data.activity, {
+        id: "legacy-move", cardId: cardID, actor: "old client", type: "moved" as const,
+        payload: { from: "todo", to: "review" }, at: "2026-01-01T00:00:00.000Z",
+      }],
+    },
+    result: undefined,
+  }))
+  const data = await run<{
+    activity: { id: string; from?: string; to?: string; fromName?: string; toName?: string }[]
+  }>(get.execute({ cardID }, worker))
+  expect(data.activity).toContainEqual(expect.objectContaining({ id: "legacy-move", from: "todo", to: "review" }))
+  expect(data.activity.find((entry) => entry.id === "legacy-move")).not.toHaveProperty("fromName")
+})
+
+test("kanban.get preserves distinct move column IDs longer than the display-name limit", async () => {
+  const { board, create, get, move } = fixture()
+  const { cardID } = await run<{ cardID: string }>(create.execute({ title: "Long column IDs" }, worker))
+  const sharedPrefix = "c".repeat(180)
+  const from = `${sharedPrefix}-source`
+  const to = `${sharedPrefix}-target`
+  expect(from).not.toBe(to)
+  expect(from.slice(0, 180)).toBe(to.slice(0, 180))
+  await board.edit({ projectID: "first", actor: "kanban" }, (data) => ({
+    board: {
+      ...data,
+      columns: data.columns.map((column) => column.id === "todo"
+        ? { ...column, id: from, name: "Long source" }
+        : column.id === "review" ? { ...column, id: to, name: "Long target" } : column),
+      cards: data.cards.map((card) => card.id === cardID ? { ...card, columnId: from } : card),
+    },
+    result: undefined,
+  }))
+
+  await run(move.execute({ cardID, column: to }, worker))
+  const data = await run<{
+    activity: { type: string; from?: string; to?: string }[]
+  }>(get.execute({ cardID }, worker))
+  expect(data.activity.find((entry) => entry.type === "moved")).toMatchObject({ from, to })
 })
 
 test("delivery reference detection accepts path and URL conventions without requiring filesystem access", () => {

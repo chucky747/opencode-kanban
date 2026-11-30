@@ -40,6 +40,28 @@
       "updated": "2026-11-27",
       "verified": "2026-11-27"
     },
+    "move-activity-sync-compatibility": {
+      "applied": "2026-11-30T13:07:27+00:00",
+      "note_sha256": "8038b4fe2241a2049cb71c07a702cc6496a436dfc14b144aeb7a458f85f59d28",
+      "origin": "user-instruction",
+      "review": {
+        "basis": "user-instruction",
+        "recorded": "2026-11-30T13:07:27+00:00",
+        "reference": "Card mx36lbuu round-4 request: normalize legacy move names before queue/library safety screening and upload exactly the normalized, validated single-file document"
+      },
+      "sources": {
+        "src/sync/changes.ts": "e01a6e8f1d1f80ccc629daee9d854be0650009a91efcb40d777d72e78a066b47",
+        "src/sync/github.test.ts": "8630c1367f1211db68d4b3a68772f72d759b4393bbde9780e4e05210787fb5c1",
+        "src/sync/github.ts": "1b416c045b4c60f5b3b4b00a23b1a3a5f2cfebf5c724fdb2e8baf5cf0e11fc4c",
+        "src/sync/library.ts": "1c342ddaf52c4ce98cc14ca68664f74fcc526606782ff2458b89f060140753d6",
+        "src/sync/projection.test.ts": "f42d8a772f0a8c0c4025b2c76ab7c723b437e250c911990497d943e0ffc3c98b",
+        "src/sync/projection.ts": "e08f2b4f17ff672bf58a964cb0450439c138e419cd044aa55be78174da0a4267",
+        "src/tools.ts": "6d6966f4bd70b85e52ec95181ebe5eba0c1d6f2ef8d786f27bc44808044a9072",
+        "tests/multi_project_layout.test.ts": "f3d9eea964b4146259256e1af347c1678707a61b94493b5bb376f21837d5daa3"
+      },
+      "updated": "2026-11-30",
+      "verified": "2026-11-30"
+    },
     "owner-decisions": {
       "applied": "2026-11-28T18:02:58+00:00",
       "note_sha256": "ac9f8e3acd65c97c63f54e62302661b7b3843edebe01a122451c1a29758fb969",

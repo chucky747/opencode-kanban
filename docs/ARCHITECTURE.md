@@ -114,6 +114,12 @@
   The remote reader rejects documents containing these paths rather than silently accepting them. Screening
   cannot guarantee that arbitrary text is safe. When reconciliation changes a screened local board, the old copy can be
   retained in local-only storage. The projection reports counts and redacted quarantine references, not paths.
+  Move-name snapshots from the earlier local implementation are also removed when queued activity is replayed and at
+  both shared-document boundaries (validation and export); `from` and `to` remain. This accepts old remote payloads
+  and prevents old pending operations from making an otherwise valid document unsafe. Queue and library-file
+  normalization happens before their secret/path screening, so the remaining fields still pass every safety check.
+  The legacy single-file writer uploads the canonical bytes of the normalized document it validated, never the
+  original name-bearing bytes.
 - A worker can apply a validated snapshot or guarded changes under the same project lock. It must perform
   network work outside that lock. Before sending, it must obtain the queue through `preparePublish` with
   the checked head and binding, so Undo cannot cancel or reuse a sequence that might already be in flight.
