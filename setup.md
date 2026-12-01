@@ -3,6 +3,172 @@
 This is the executable checklist for an agent. The plugin needs no account, key
 or credential; the only decision is the display name written on cards.
 
+For an existing Windows or macOS checkout, skip to [What this changes](#what-this-changes).
+
+## Linux setup (Arch and Ubuntu)
+
+This installs the public plugin for your local OpenCode Desktop. The base board
+does not need Swarm, GitHub sign-in, sync, or any secrets. Use Bash for the
+commands below. Use `sudo` only for system packages, not to clone, build, or edit
+your OpenCode settings.
+
+### 1. Install and check the prerequisites
+
+- **OpenCode Desktop:** This plugin is built against the OpenCode 2.3.2 SDK
+  (the packages it uses to talk to Desktop and the server). Check **Settings →
+  About** and use a Desktop release compatible with that API. The
+  [official Desktop downloads](https://opencode.ai/docs/#desktop) offer the
+  latest build, not necessarily 2.3.2. A 2.x version alone does not prove
+  compatibility; verify the panel in step 5 on the build you install.
+
+  **Already using OpenCode Desktop?** Keep your current compatible build and
+  skip the install commands below. Do not upgrade a running Desktop as part of
+  Kanban setup. If you need a different release, verify before opening it with
+  your existing profile that it preserves whether your native scheduled jobs
+  are allowed to run. For example,
+  [OpenCode 2.4.3](https://github.com/anomalyco/opencode/blob/v2.4.3/packages/core/src/config/normalize.ts#L505-L511)
+  enables automations by default and ignores the old
+  `experimental.automations: false` setting. If you cannot confirm the
+  intended state, do not open the new release with that profile.
+
+  **Fresh machine with no existing OpenCode profile?** Use the install commands
+  below.
+  Run `uname -m`: `x86_64` is x64 (`amd64` in the Debian filename); `aarch64`
+  is ARM64. Choose the matching file. Run the following from its download
+  directory; the examples are for x64:
+  - **Ubuntu:** `sudo apt install ./opencode-desktop-linux-amd64.deb`, then
+    open OpenCode from your app launcher.
+  - **Arch:** `chmod u+x ./opencode-desktop-linux-x86_64.AppImage`, then
+    `./opencode-desktop-linux-x86_64.AppImage` as your normal user. If it fails
+    with a FUSE error, see the
+    [official AppImage FUSE guide](https://docs.appimage.org/user-guide/troubleshooting/fuse.html)
+    for Arch's `fuse2` package or the extract-and-run fallback. Keep the app's
+    sandbox enabled.
+- **OpenCode CLI:** Run `opencode --version` even if `opencode` is already
+  installed. It must report **2.x** before you edit any OpenCode settings.
+  V1 uses the same command name. If it reports 1.x, follow
+  [Migrate from V1](https://opencode.ai/docs/migrate-v1) before installing V2.
+  If the CLI is missing, use the [official CLI instructions](https://opencode.ai/docs/#cli):
+  for example, `npm install -g @opencode/cli` after installing Node, or the
+  standalone Linux binary if your npm install location is not user-writable.
+  Recheck the version after installing. The CLI does not replace Desktop.
+- **Git and Node.js with npm:** `git --version`, `node --version`, and
+  `npm --version` should all print versions. Get Git with `sudo apt install git`
+  on Ubuntu (run `sudo apt update` first if needed) or `sudo pacman -S --needed git`
+  on an up-to-date Arch system. Use [Node.js 24 LTS](https://nodejs.org/en/download)
+  or a newer supported LTS. Node 22 must be at least 22.12 for Vite; do not
+  assume the distro's `nodejs` package is recent enough. `npx --yes bun --version`
+  should also print a version. It can fetch the Bun runtime from npm without
+  installing it globally.
+
+Start Desktop with its own local server selected. Run `opencode service status`
+as the same Linux user; make sure the CLI targets that server, not a remote or
+standalone instance. Prefer matching CLI and Desktop versions.
+
+### 2. Dry run: preview the paths and settings (no config writes)
+
+```bash
+config_dir="$HOME/.config/opencode"
+plugin_dir="$config_dir/local-plugins/kanban"
+printf 'Config directory: %s\nPlugin checkout: %s\n' "$config_dir" "$plugin_dir"
+```
+
+If your OpenCode already uses a different global configuration directory (for
+example through an environment override), first confirm the actual directory used
+by Desktop and the CLI. Set `config_dir` to that directory and set `plugin_dir`
+again with the second line above. Do not set an override just for this install.
+
+Use the existing `opencode.json` **or** `opencode.jsonc` in that directory; if
+both exist, inspect both and confirm which file supplies your global plugin
+settings before editing. If neither exists, plan to create `opencode.jsonc`.
+Preview adding just `"./local-plugins/kanban"` to `plugins`. If you want a
+display name other than the default `me`, preview the object shown below instead.
+If an older entry, a discovered install under `plugins/`, or the target checkout
+already exists, stop and resolve it before proceeding; don't add a second copy or
+overwrite a checkout.
+
+### 3. Clone, build and test before activating
+
+```bash
+(
+  set -e
+  mkdir -p -- "$config_dir/local-plugins"
+  git clone https://github.com/jtmb/opencode-kanban.git "$plugin_dir"
+  cd "$plugin_dir"
+  git status --porcelain
+  npx --yes bun install --frozen-lockfile
+  npx --yes bun run verify
+  test -s dist/gui-experimental.cjs
+  git status --porcelain
+)
+```
+
+Both Git status commands should print nothing. `verify` runs the GUI build, Bun
+tests, type check, and design check. Continue only if everything exits 0 and
+`dist/gui-experimental.cjs` exists and is nonempty. `local-plugins/` is deliberately
+outside the OpenCode `plugins/` auto-discovery directory: the build does not
+activate it.
+
+### 4. Back up, merge and reload
+
+Set `config` in the shell to the file you chose (change `.jsonc` to `.json` if
+appropriate). If it already exists, make a private backup before editing:
+
+```bash
+config="$config_dir/opencode.jsonc"
+if [ -f "$config" ]; then
+  (
+    set -e
+    backup=$(mktemp -- "$config.before-kanban.XXXXXX")
+    cp -- "$config" "$backup"
+    printf 'Backup: %s\n' "$backup"
+  )
+fi
+```
+
+Stop if the backup fails. In a text editor that supports JSON with comments
+(JSONC), add one entry to the existing `plugins` array, or add the array if absent.
+Do not replace the file or duplicate the key. Keep its other entries, settings
+and comments. Use either `"./local-plugins/kanban"` for the default name or:
+
+```json
+{ "package": "./local-plugins/kanban", "options": { "user": "Your display name" } }
+```
+
+If this is a new file, use `{ "plugins": ["./local-plugins/kanban"] }`. Relative
+plugin paths resolve from the config file that contains the entry, so the path
+matches the checkout above.
+
+Warn anyone using the same service before saving and reloading: the reload
+rebuilds **every loaded location** and can cancel pending permission prompts
+or forms in other chats.
+
+```bash
+opencode api post /api/location/reload
+opencode plugin list
+```
+
+The reload succeeds with HTTP 204; the plugin list should show
+`opencode-kanban` from the new local path. If the reload reports an error, still
+check the list before doing anything more, and check that the CLI and Desktop
+use the same server.
+
+### 5. Check Desktop and roll back if needed
+
+In **Settings → Extensions → Plugins**, check that `opencode-kanban` is active.
+Open a chat in a disposable local project, open **Board**, add a test card, and
+move it between columns (e.g. Todo to In Progress). Check for the Undo toast and
+that the new column is still shown after reopening the board. Remove the test
+card. The build and tests alone do not verify the packaged Desktop UI.
+
+To roll back, remove only the entry you added (and the `plugins` key only if
+you created it and it is empty). If the install created the config and nothing
+else has changed, remove that new file; restore a backup wholesale only if it
+will not erase later edits. Warn other users of the service, run
+`opencode api post /api/location/reload` again, and confirm `opencode plugin list`
+no longer lists the local install. You can then remove the new clone if it has
+no work you need. Removing the plugin does not delete saved boards.
+
 ## What this changes
 
 | Change | Where |
@@ -21,6 +187,7 @@ belongs to the project and lives on the server that owns the session.
 | Requirement | Check | Expected |
 | --- | --- | --- |
 | OpenCode Desktop with the 2.3.2 GUI plugin API | **Settings → About** | a compatible Desktop build |
+| OpenCode V2 CLI | `opencode --version` (or use the Desktop CLI path shown below) | 2.x before editing settings; for 1.x, see [Migrate from V1](https://opencode.ai/docs/migrate-v1) |
 | Bun, fetched by `npx` (Node 20 or newer provides `npx`) | `npx --yes bun --version` | a version prints |
 | The server half loaded on the server that owns the session | the plugin list after setup | `opencode-kanban` listed |
 
@@ -72,7 +239,7 @@ Merge the entry into the existing `plugins` array and restart the service:
 & "$env:LOCALAPPDATA\Programs\ai.opencode.desktop\resources\opencode-cli.exe" service restart
 ```
 
-On macOS and Linux run `opencode service restart`.
+On macOS run `opencode service restart`.
 
 ## 4. Verify
 

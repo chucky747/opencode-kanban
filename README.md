@@ -67,11 +67,12 @@ feature-by-feature record.
 with repository and terminal access; it is not a shell command:
 
 ```text
-Read plugins/kanban/setup.md and the checkout's AGENTS.md when it has one: inspect the paths and config, dry-run first, respect my current settings and existing permissions, leave the optional Swarm integration off unless I choose it, then run the verification command and show me the result.
+Read setup.md (plugins/kanban/setup.md in the monorepo) and the checkout's AGENTS.md when it has one: use the steps for my operating system, dry-run first, preserve my settings and permissions, leave optional integrations off, then verify the install and show me the result.
 ```
 
-**Prefer the terminal?** Add the plugin to the `plugins` array of your OpenCode
-config (`opencode.json` or `opencode.jsonc`):
+**Prefer the terminal?** On Linux, follow [Linux setup (Arch and Ubuntu)](setup.md#linux-setup-arch-and-ubuntu).
+For the existing checkout setup, add the plugin to the `plugins` array of your
+OpenCode config (`opencode.json` or `opencode.jsonc`):
 
 ```jsonc
 {
@@ -90,7 +91,7 @@ A new local plugin is loaded when the background service starts:
 & "$env:LOCALAPPDATA\Programs\ai.opencode.desktop\resources\opencode-cli.exe" service restart
 ```
 
-On macOS and Linux, use `opencode service restart`. Settings → Extensions → Plugins then lists `opencode-kanban`.
+On macOS, use `opencode service restart`. Settings → Extensions → Plugins then lists `opencode-kanban`.
 
 ## Usage
 

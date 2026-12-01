@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { existsSync } from "node:fs"
+import { dirname } from "node:path"
+import { fileURLToPath } from "node:url"
 import {
   configPath, diagnostic, displayPath, entryBlock, packageRoot, refusalText, registrationEntries,
   registrationStatus, sameDirectory, siblingEntry, type PluginInfo,
@@ -50,7 +52,7 @@ describe("project-config registration guidance", () => {
     // This repository keeps the sibling, so the entry is its real absolute directory; a standalone install keeps the name.
     expect(existsSync(sibling) || sibling === "orchestration-plugin").toBe(true)
     expect(registrationEntries([], root)[0]!.package).toBe(displayPath(root))
-    expect(displayPath(root)).toMatch(/[\\/]plugins[\\/]kanban$/)
+    expect(root).toBe(dirname(fileURLToPath(new URL("../package.json", import.meta.url))))
   })
 })
 
