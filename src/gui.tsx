@@ -4,6 +4,7 @@ import { createSync, windowChannel } from "./sync"
 import { Command, MenuItem, Panel, Plugin, SettingsPage, Slot, Store } from "@opencode/plugin/gui"
 import { main } from "./gui/main"
 import { decodePrefs, PrefsSchema, projectLocation, sessionDirectory, type Prefs } from "./store"
+import { addSidebarEntry } from "./sidebar-entry"
 import { applySummary, createController, setSync } from "./ui/controller"
 import { BoardPanel, type Request } from "./ui/panel"
 import { GITHUB_SYNC_PAGE, GitHubSettings, type SettingsTarget } from "./ui/github-settings"
@@ -184,6 +185,8 @@ const setup: Plugin.Setup<typeof definition> = (ctx) => {
       )
     },
   } as any)
+
+  addSidebarEntry(ctx, { id: ctx.id, title: "Board", icon: "task", order: 21, panelKey, fallback: () => open() })
 
   ctx.add(Slot, {
     at: "session.location.menu",

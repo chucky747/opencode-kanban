@@ -98,6 +98,7 @@ On macOS, use `opencode service restart`. Settings → Extensions → Plugins th
 | Entry point | What it does |
 |---|---|
 | `+` menu before the panel tabs → **Board** | Opens the board tab in the side panel |
+| **Board** in the left sidebar, under Automations | Shows the board, or hides it when it is showing |
 | **Board** button in the chat header | Opens the board; shows the number of cards that are not done |
 | Command palette **Open board**, `mod+shift+k` | Opens the board |
 | Command palette **Find card**, `mod+shift+j` | Quick find over the project's cards |
@@ -214,8 +215,9 @@ npx --yes bun run build      # writes dist/gui-experimental.cjs (committed)
 
 ## Limits
 
-- **No left-sidebar entry.** The 2.3.2 plugin API has no top-level sidebar registry. The board is a side-panel tab
-  with the entry points listed above.
+- **The sidebar entry depends on the app's own markup.** The plugin API has no top-level sidebar registry, so the
+  entry is placed next to the app's Automations row (checked on Desktop 2.4.3). If the app has no such row, for
+  example with tabs along the top, the entry is not shown and the other entry points still work.
 - **Draft fallback cannot link.** If a server cannot create sessions through the API, "Start session" opens a
   draft chat with the prompt filled in. That draft cannot be linked to the card.
 - **WIP limits are advisory.** As in Ingenium, they warn but never block a move.

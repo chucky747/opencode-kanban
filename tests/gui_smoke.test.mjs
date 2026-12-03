@@ -737,6 +737,30 @@ test("setup registers the panel, menu item, four commands and two slots", () => 
   assert.deepEqual(h.reg.slots.map((s) => s.at).sort(), ["session.header", "session.location.menu"])
 })
 
+test("the sidebar entry sits below Automations, shows or hides the board, and goes away with the plugin", async () => {
+  const h = harness()
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 60))
+  const nav = el("div", {},
+    el("button", { "data-action": "vertical-tabs-automations", class: "row" }),
+    el("button", { "data-action": "vertical-tabs-settings" }))
+  document.body.append(nav)
+  await settle()
+  const rows = () => [...nav.children].map((node) => node.getAttribute("data-action"))
+  assert.deepEqual(rows(), ["vertical-tabs-automations", "sidebar-entry-opencode-kanban", "vertical-tabs-settings"])
+  const entry = nav.children[1]
+  assert.equal(entry.textContent, "Board")
+  assert.equal(entry.className, "row")
+  const calls = []
+  h.ctx.layout.open = (key, session, options) => calls.push(["open", key, session.id, options])
+  entry.click()
+  assert.deepEqual(calls, [["open", "opencode-kanban:main", "ses_a", undefined]])
+  h.ctx.sessions.current = () => undefined
+  entry.click()
+  assert.equal(h.alerts.at(-1).title, "Open a project first")
+  h.root()
+  await settle()
+  assert.deepEqual(rows(), ["vertical-tabs-automations", "vertical-tabs-settings"])
+})
 test("the panel renders the four default columns and adds a card inline", async () => {
   const h = harness()
   await flush()
