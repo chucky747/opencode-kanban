@@ -176,12 +176,19 @@ const setup: Plugin.Setup<typeof definition> = (ctx) => {
         const board = header.board()
         return board.cards.filter((card) => !board.columns.find((col) => col.id === card.columnId)?.done).length
       })
+      const label = () => count() ? `Board (${count()} open)` : "Board"
       return (
-        <ctx.ui.Button size="small" variant="ghost-muted" icon="task" onClick={() => open(undefined, input.session)}>
-          <Show when={count()} fallback="Board">
-            {`Board (${count()} open)`}
+        <ctx.ui.Tooltip value={label()} placement="bottom">
+          <Show
+            when={count() > 0}
+            fallback={<ctx.ui.IconButton icon="task" label={label()} size="small" variant="ghost-muted" onClick={() => open(undefined, input.session)} />}
+          >
+            <ctx.ui.Button size="small" variant="ghost-muted" icon="task" onClick={() => open(undefined, input.session)}>
+              <span aria-hidden="true" data-header-count="">{count()}</span>
+              <span style={{ position: "absolute", width: "1px", height: "1px", overflow: "hidden", "clip-path": "inset(50%)" }}>{label()}</span>
+            </ctx.ui.Button>
           </Show>
-        </ctx.ui.Button>
+        </ctx.ui.Tooltip>
       )
     },
   } as any)

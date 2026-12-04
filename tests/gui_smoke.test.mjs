@@ -61,7 +61,7 @@ const ui = {
     b.addEventListener("click", (e) => !p.disabled && p.onClick?.(e))
     return b
   },
-  Tooltip: (p) => el("span", {}, p.children),
+  Tooltip: (p) => { const node = el("span"); web.insert(node, () => p.children); return node },
   Menu: (p) => {
     const root = el("span", { "data-menu": p.label })
     const rows = (items) => items.flatMap((i) => (i.type === "group" ? rows(i.items) : i.type === "separator" ? [] : [i]))
@@ -737,6 +737,47 @@ test("setup registers the panel, menu item, four commands and two slots", () => 
   assert.deepEqual(h.reg.slots.map((s) => s.at).sort(), ["session.header", "session.location.menu"])
 })
 
+test("the header button is only an icon and keeps its name for screen readers", () => {
+  const h = harness()
+  const slot = h.reg.slots.find((s) => s.at === "session.header")
+  const box = el("div")
+  disposers.push(web.render(() => slot.render({ session: h.ctx.sessions.current() }), box))
+  const button = box.querySelector("button")
+  assert.equal(button.textContent, "")
+  assert.equal(button.getAttribute("data-icon"), "task")
+  assert.match(button.getAttribute("aria-label"), /^Board/)
+})
+
+test("the header count appears, goes up, and drops when a card is done", async () => {
+  const h = harness()
+  const slot = h.reg.slots.find((s) => s.at === "session.header")
+  const box = el("div")
+  document.body.append(box)
+  disposers.push(web.render(() => slot.render({ session: h.ctx.sessions.current() }), box))
+  await flush()
+  const shown = () => box.querySelector("[data-header-count]")?.textContent
+  const add = async (title) => {
+    h.mount.querySelector('[aria-label="Add card to Todo"]').click()
+    await flush()
+    const input = h.mount.querySelector('input[aria-label="New card in Todo"]')
+    input.value = title
+    input.dispatchEvent(new window.Event("input"))
+    input.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter" }))
+    await flush()
+    await flush()
+  }
+  assert.equal(shown(), undefined)
+  await add("One")
+  assert.equal(shown(), "1")
+  await add("Two")
+  assert.equal(shown(), "2")
+  assert.ok(box.textContent.includes("Board (2 open)"))
+  const { version } = h.server.entries.get("board.a")
+  await h.server.board.mutate({ projectID: "a", actor: "me" }, { kind: "move", id: h.boardDoc().cards[0].id, columnId: "done", index: 0 }, version)
+  await flush()
+  await flush()
+  assert.equal(shown(), "1")
+})
 test("the sidebar entry sits below Automations, shows or hides the board, and goes away with the plugin", async () => {
   const h = harness()
   const settle = () => new Promise((resolve) => setTimeout(resolve, 60))
